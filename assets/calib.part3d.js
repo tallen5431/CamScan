@@ -160,6 +160,13 @@
     return out;
   }
 
+  // The outlines other views (or the cavity) of this photo follow: never a hole of this one.
+  function otherIds(p, here, role){
+    return ['top', 'side', 'end', 'cavity'].filter(function(r){ return r !== role; }).map(function(r){
+      var w = p.views[r]; return (w && w.source === here && w.ann_id != null) ? w.ann_id : null;
+    }).filter(function(id){ return id != null; });
+  }
+
   // ---- assigning the selected outline to a view -----------------------------------------
   // `forced`: the user saw the size warning and chose Save anyway. From the toast it holds the
   // outline and photo that warning was about, since the toast stays up 30 s and the selection
@@ -173,7 +180,7 @@
       toast('That outline’s photo is no longer open. Open it again, then choose the outline’s view.');
       return false;
     }
-    var prof = kept ? kept.prof : (o.partProfile && o.partProfile());
+    var prof = kept ? kept.prof : (o.partProfile && o.partProfile(null, { exclude: otherIds(job.part(), here, role) }));
     if(!prof){
       toast(o.isCalibrated && !o.isCalibrated() ? 'Set this photo’s scale first, then choose the outline’s view.'
                                                 : 'Select a closed outline first, then choose its view.');
@@ -281,11 +288,13 @@
       if(!v || v.ann_id == null || v.source !== here || v.photo_removed) return;
       var alive = (o.ann && o.ann.items || []).some(function(a){ return a.id === v.ann_id && a.type === 'polyline' && a.closed; });
       if(!alive){ if(!v.orphan){ v.orphan = true; n++; } return; }
-      var prof = noScale ? null : o.partProfile(v.ann_id);
+      var prof = noScale ? null : o.partProfile(v.ann_id, { exclude: otherIds(p, here, r) });
       if(!prof){
         if(noScale && v.unscaled !== UNSCALED){ v.unscaled = UNSCALED; n++; }
         return;
       }
+      // The holes inside it follow too: a hole traced, dragged or deleted after assigning.
+      if(JSON.stringify(prof.holes || []) !== JSON.stringify(v.holes || [])){ v.holes = prof.holes || []; v.updated = new Date().toISOString(); n++; }
       if(JSON.stringify([prof.points, prof.mm_per_px, prof.image_height]) !== JSON.stringify([v.points, v.mm_per_px, v.image_height])){
         // The photo's own scale moved under a Match factor (a raised-face offset, a new ruler
         // line, Square up): both correct the same error, and kept together they compounded —
@@ -331,6 +340,8 @@
     var s = { points: v.points, mm_per_px: (Number(v.mm_per_px) || 1) * k, image_height: v.image_height,
               rot: v.rot || 0, flip_h: !!v.flip_h, flip_v: !!v.flip_v, source: v.source || '' };
     if(role === 'side' && (v.covers === 'start' || v.covers === 'end')) s.covers = v.covers;
+    // The holes traced inside the outline, cut straight through (unless switched off on its row).
+    if(role !== 'cavity' && !v.no_holes && Array.isArray(v.holes) && v.holes.length) s.holes = v.holes;
     return s;
   }
   // Give an outline a different role — it was assigned as End and is really the Side — without
@@ -557,6 +568,7 @@
       // other hand from the photo. Right only for a photo of the underside — a user who
       // flipped the Top to make a turned-over STL "look right" in CAD got a mirrored part.
       var mirrorTop = v && r[0] === 'top' && (!!v.flip_h !== !!v.flip_v);
+      var nHoles = (v && r[0] !== 'cavity' && Array.isArray(v.holes)) ? v.holes.length : 0;
       meta.innerHTML = '<b>' + esc(r[1]) + '</b> <span style="font-size:12px;color:' + (v ? '#9fe6c2' : '#7f8f98') + ';">' +
         (v ? ((v.size_mm ? v.size_mm[0].toFixed(1) + ' × ' + v.size_mm[1].toFixed(1) + ' mm' : 'set') +
               ((v.rot || v.flip_h || v.flip_v) ? ' · turned' : '')) : 'not set — ' + esc(r[2])) + '</span>' +
@@ -565,9 +577,15 @@
         (flag ? '<br><span data-flag="' + r[0] + '" style="font-size:12px;color:#f3c969;">⚠ ' + esc(flag) + '</span>'
          : (v && v.ann_id != null ? '<br><span style="font-size:11.5px;color:#7f9aa5;">follows its outline' +
             (v.updated ? ' · updated ' + esc(new Date(v.updated).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'})) : '') + '</span>' : '')) +
+        (nHoles ? '<br><button type="button" data-act="holes" data-role="' + r[0] + '" aria-pressed="' + (!v.no_holes) + '" ' +
+                  'style="min-height:30px;margin-top:3px;padding:3px 9px;border-radius:7px;cursor:pointer;font-size:12px;' +
+                  (v.no_holes ? 'background:#151515;color:#9fb2bb;border:1px solid #2a3540;' : 'background:#10262e;color:#9fe6c2;border:1px solid #2b5560;') + '">' +
+                  (v.no_holes ? '☐ ' : '☑ ') + 'Cut its ' + nHoles + ' hole' + (nHoles === 1 ? '' : 's') + ' through</button>' : '') +
         (mirrorTop ? '<br><span data-mirror-top="1" style="font-size:12px;color:#f3c969;">⚠ flipped: the part is now a mirror image of the photo — ' +
                      'right only if the photo shows its underside. Use ⟲ to turn it instead.</span>' : '');
       row.appendChild(meta);
+      var hb = meta.querySelector('button[data-act="holes"]');
+      if(hb) hb.onclick = function(){ v.no_holes = !v.no_holes; job.savePart(); render(); };
       if(v){
         var acts = [['rot', '⟲', 'Rotate a quarter turn'], ['fliph', '⇋', 'Flip end for end'], ['flipv', '⇵', 'Flip upside down'],
                     ['clear', '✕', 'Remove this view']];

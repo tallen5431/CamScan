@@ -169,6 +169,11 @@ is built from several outlines instead of one, each traced on whichever photo sh
      the preview's X / Y / Z marker matches its axes (X along the length, Z up). Fusion set to
      Y up shows a Z-up file lying on its back: Preferences → General → Default modeling
      orientation → Z up.
+  HOLES: the holes traced inside a view's outline — the slots and openings a trace finds
+  (shown in orange), or any closed outline or circle drawn wholly inside it — are cut
+  straight through the part along that view's direction: a hole in a silhouette is a line of
+  sight through the part. Each view's row says how many ("☑ Cut its 12 holes through") and
+  that switch leaves them out. Delete a hole on the photo and it leaves the part too.
   HOLLOW: put a wall thickness in "Hollow — wall (mm)" and the part comes out as a cover of
   that wall, open underneath, turned plate-down for printing — with Top alone or with Side
   and End views too. Leave it empty for a solid part.

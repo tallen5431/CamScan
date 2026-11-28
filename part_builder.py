@@ -629,6 +629,76 @@ def _ccw(p: np.ndarray) -> np.ndarray:
 _WELD_MM = 0.01
 
 
+MAX_VIEW_HOLES = 64        # as MAX_PROFILE_HOLES for a single profile: a trace finds a handful
+
+
+def _view_holes(raw, role: str) -> List[np.ndarray]:
+    """The holes traced inside a view's outline (a dish rack's slots, a bolt pattern), in the
+    same units as its points. A hole that is not a usable ring is left out, not fatal: the
+    part still builds from its outline."""
+    if raw in (None, ""):
+        return []
+    if not isinstance(raw, (list, tuple)):
+        raise PartError(f"The {role} view's holes must be a list of outlines.")
+    if len(raw) > MAX_VIEW_HOLES:
+        raise PartError(f"The {role} view has too many holes ({len(raw)}; at most {MAX_VIEW_HOLES}).")
+    out = []
+    for h in raw:
+        try:
+            out.append(_ring(h, f"{role} view's hole"))
+        except PartError:
+            continue
+    return out
+
+
+def _cut_view_holes(solid, vs, size, info, notes):
+    """Cut each view's holes straight through the part along that view's direction.
+
+    A hole in a silhouette is a line of sight through the part: a Top photo of a dish rack
+    shows the counter through its slots, so there is no material anywhere above or below them.
+    The holes used to be left out — only the outer outline went into the part, and the rack
+    came out a solid block. Placed with the view's own transform (View.place), so each hole
+    keeps its exact place inside the outline through every rescale, stretch and turn."""
+    cut_by = {}
+    for role, view in vs.items():
+        holes = getattr(view, "holes_raw", None) or []
+        if not holes:
+            continue
+        n_ax = AXES[role][2]
+        cut, n = None, 0
+        for h in holes:
+            try:
+                cs = _cross_section(view.place(h))
+            except Exception:
+                continue
+            if cs.area() < 0.01:                # a speck, not a hole
+                continue
+            pr = _prism(cs, role, -_MARGIN, size[n_ax] + _MARGIN)
+            cut = pr if cut is None else cut + pr
+            n += 1
+        if cut is None:
+            continue
+        after = solid - cut
+        if after.is_empty() or after.volume() <= 0:
+            raise PartError(f"The holes traced inside the {role} outline remove the whole part — "
+                            f"one may be the outline itself, or traced on another part.")
+        if after.volume() < solid.volume() - 1e-6:
+            cut_by[role] = n
+        solid = after
+    if cut_by:
+        info["holes_cut"] = cut_by
+        notes.append("Cut {} straight through the part.".format(", ".join(
+            "{} hole{} traced inside the {} outline".format(n, "" if n == 1 else "s", r.capitalize())
+            for r, n in cut_by.items())))
+        pieces = len(solid.decompose())
+        if pieces > 1:
+            info["warnings"].append(
+                "The holes split the part into {} separate pieces — a hole may run into the outline "
+                "or into another hole. Check them in the preview; drag a dot, or delete a hole you do "
+                "not want cut.".format(pieces))
+    return solid
+
+
 def _cross_section(p: np.ndarray):
     return mf.CrossSection([_ccw(np.asarray(p, float))]).simplify(_WELD_MM)
 
@@ -819,6 +889,7 @@ def _build_part(info, views, depth_mm, cavity, clearance_mm, wall_mm, mirror, up
                         keep_tilt=bool(spec.get("keep_tilt")))
         if vs[role].tilt:
             info["deskew"].append({"view": role, "deg": round(vs[role].tilt, 2)})
+        vs[role].holes_raw = _view_holes(spec.get("holes"), role)
     # Each view's size as the builder reads it — after the deskew, before any fit — which is
     # not the photo's bounding box the dialog's rows show when a view was turned.
     info["measured_mm"] = {r: [round(float(x), 2) for x in v.extent] for r, v in vs.items()}
@@ -1150,7 +1221,10 @@ def _build_part(info, views, depth_mm, cavity, clearance_mm, wall_mm, mirror, up
     # Uniform wall on a Top outline alone: the existing, measured shell builder (bosses round
     # holes and all), for the case it was built for.
     if shell_wall is not None and not shaped:
-        tris, sinfo = build_shell(vs["top"].pts.tolist(), [], Z, shell_wall)
+        top_holes = [vs["top"].place(h).tolist() for h in getattr(vs["top"], "holes_raw", [])]
+        tris, sinfo = build_shell(vs["top"].pts.tolist(), top_holes, Z, shell_wall)
+        if top_holes:
+            info["holes_cut"] = {"top": len(top_holes)}
         if tris is None:
             raise PartError(sinfo.get("reason") or "Could not build the cover.")
         is_shell = sinfo.get("kind") == "shell"
@@ -1284,6 +1358,8 @@ def _build_part(info, views, depth_mm, cavity, clearance_mm, wall_mm, mirror, up
                 info["warnings"].append(
                     f"Some of the wall is thinner than {THIN_WALL_MM} mm — too thin to print "
                     f"reliably. Reduce the clearance or check the cavity's size.")
+
+    solid = _cut_view_holes(solid, vs, size, info, notes)
 
     # The size is the part's, not the box's: a blob the other views cut away is not in it.
     bb = solid.bounding_box()

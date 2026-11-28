@@ -928,7 +928,7 @@ def _num(value, default=None):
 def export_part():
     """A part built from several traced views — see part_builder.
 
-    Body: { views: { top|side|end: {points, mm_per_px, image_height, rot, flip_h, flip_v,
+    Body: { views: { top|side|end: {points, holes: [[[x, y], ...], ...], mm_per_px, image_height, rot, flip_h, flip_v,
                                     scale, rot_deg, keep_tilt,
                                     source, covers: all|start|end (side only)},
                      cavity: {..same.., view, align, open, depth_mm} },
@@ -983,7 +983,21 @@ def export_part():
         # The dialog's Match buttons and fine turn; part_builder checks their ranges.
         scale = _num(entry.get("scale"), 1.0)
         rot_deg = _num(entry.get("rot_deg"), 0.0)
-        return {"points": pts, "rot": rot, "flip_h": bool(entry.get("flip_h")),
+        # The holes traced inside the outline (cut through the part): each converted exactly
+        # as the outline is, so it keeps its place in it. A hole that is not a usable ring is
+        # dropped; the part still builds from its outline.
+        raw_holes = entry.get("holes")
+        holes = []
+        if raw_holes not in (None, ""):
+            if not isinstance(raw_holes, list):
+                raise ValueError(f"{what} holes are not a list")
+            if len(raw_holes) > MAX_PROFILE_HOLES:
+                raise ValueError(f"{what} has too many holes ({len(raw_holes)}; at most {MAX_PROFILE_HOLES})")
+            for h in raw_holes:
+                hp = _points_mm(h, mpp, ih)
+                if hp is not None:
+                    holes.append(hp)
+        return {"points": pts, "holes": holes, "rot": rot, "flip_h": bool(entry.get("flip_h")),
                 "flip_v": bool(entry.get("flip_v")), "covers": covers,
                 "scale": scale, "rot_deg": rot_deg, "keep_tilt": bool(entry.get("keep_tilt")),
                 "source": str(entry.get("source") or "")[:500]}

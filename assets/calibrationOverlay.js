@@ -1224,25 +1224,67 @@
       // Returns {points, mm_per_px, image_height, size_mm:[w,h]} or null.
       // The selected closed outline as a profile in mm — or, given `id`, that outline (a 3D
       // view follows the outline it was assigned from; see calib.part3d.js sync).
-      partProfile(id){
+      // opts.exclude: ids of other outlines in use (another view's, a cavity's), never its holes.
+      partProfile(id, opts){
         const a = (id != null) ? this.ann.items.find(it => it.id === id && it.type === 'polyline' && it.closed)
                                : this.selectedProfile();
         if(!a) return null;
+        const holeItems = this._holesInside(a, (opts && opts.exclude) || []);
         // No scale, no profile. The DXF builder falls back to 1 mm/px, and a view synced from
         // that (Clear, to redo the scale) went from 200x90 to 400x180 "mm" with no warning.
         // (An unconfirmed candidate's mm_per_px is no scale either: _scaleForPoint refuses it.)
         const candidate = this.data && this.data.calibration_usable===false && !this._markerConfirmed;
         const scale = this.getScale() || (candidate ? 0 : (this.data?.mm_per_px || 0));
         if(!(scale > 0) && !this.opts.manualHomography) return null;
-        const req = Xport._buildDXFRequest(this._dataForMeasure(), { items:[a] },
+        const req = Xport._buildDXFRequest(this._dataForMeasure(), { items:[a].concat(holeItems) },
                       { image_height:this._imgH(), mm_per_px:scale,
                         allowHomography:this._allowHomography() });
-        const g = (req.geometry||[]).find(x => x && x.type==='polyline' && x.closed);
-        if(!g || !Array.isArray(g.points) || g.points.length < 3) return null;
+        const shapes = (req.geometry||[]).filter(x => x && ((x.type==='polyline' && x.closed) || x.type==='circle'));
+        const g = shapes[0];
+        if(!g || g.type!=='polyline' || !Array.isArray(g.points) || g.points.length < 3) return null;
         const s = Number(g.mm_per_px) || 1;
         const xs = g.points.map(p => p[0]*s), ys = g.points.map(p => p[1]*s);
-        return { points: g.points, mm_per_px: s, image_height: req.image_height || 0, ann_id: a.id,
+        // The holes in the outline's own units (its points' px, or plane mm), so the server
+        // converts them exactly as it converts the outline; a circle as a 48-sided ring.
+        const holes = [];
+        shapes.slice(1).forEach(h => {
+          const k = (Number(h.mm_per_px) || 1) / s;
+          if(h.type === 'polyline' && Array.isArray(h.points) && h.points.length >= 3){
+            holes.push(h.points.map(p => [p[0]*k, p[1]*k]));
+          }else if(h.type === 'circle' && h.radius_px > 0){
+            const ring = [];
+            for(let i=0;i<48;i++){ const t=2*Math.PI*i/48; ring.push([(h.center_x + h.radius_px*Math.cos(t))*k, (h.center_y + h.radius_px*Math.sin(t))*k]); }
+            holes.push(ring);
+          }
+        });
+        return { points: g.points, mm_per_px: s, image_height: req.image_height || 0, ann_id: a.id, holes,
+                 hole_ids: holeItems.map(h => h.id),
                  size_mm: [Math.max(...xs)-Math.min(...xs), Math.max(...ys)-Math.min(...ys)] };
+      }
+      // Closed outlines and circles lying wholly inside outline `a` — the holes a trace found
+      // in it (a dish rack's slots, a bolt pattern) or drew by hand. The 3D part cuts them
+      // straight through: a hole in a silhouette is a line of sight through the part.
+      _holesInside(a, exclude){
+        const poly = a.pts || [];
+        if(poly.length < 3) return [];
+        const inside = (x, y) => {
+          let c = false;
+          for(let i=0, j=poly.length-1; i<poly.length; j=i++){
+            const [xi, yi] = poly[i], [xj, yj] = poly[j];
+            if(((yi > y) !== (yj > y)) && (x < (xj - xi) * (y - yi) / ((yj - yi) || 1e-12) + xi)) c = !c;
+          }
+          return c;
+        };
+        return this.ann.items.filter(it => {
+          if(it === a || exclude.indexOf(it.id) >= 0) return false;
+          if(it.type === 'polyline' && it.closed && Array.isArray(it.pts) && it.pts.length >= 3)
+            return it.pts.every(p => inside(p[0], p[1]));
+          if(it.type === 'circle' && it.radius > 0 && Array.isArray(it.center)){
+            for(let k=0;k<8;k++){ const t=Math.PI*k/4; if(!inside(it.center[0]+it.radius*Math.cos(t), it.center[1]+it.radius*Math.sin(t))) return false; }
+            return true;
+          }
+          return false;
+        });
       }
       // The selected item when it is a closed profile that can take a depth, else null.
       selectedProfile(){
@@ -1916,7 +1958,11 @@
 
         const exclude=[];
         try{
-          ((this.data && this.data.markers) || []).forEach(function(m){
+          // Only a real marker is kept out of the trace. An unconfirmed detection is often the
+          // part itself — a dark rectangular part reads as "a dark square" — and excluding it
+          // left the trace nothing to find ("Couldn't find the part inside your Area box").
+          const realMarker = !(this.data && this.data.calibration_usable === false) || !!this._markerConfirmed;
+          if(realMarker) ((this.data && this.data.markers) || []).forEach(function(m){
             const cs=m.corners||[]; if(cs.length<4) return;
             const xs=cs.map(c=>c.x), ys=cs.map(c=>c.y);
             const x=Math.min.apply(null,xs), y=Math.min.apply(null,ys);

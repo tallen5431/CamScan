@@ -1215,8 +1215,10 @@
     var rec = { points: prof.points, mm_per_px: prof.mm_per_px, image_height: prof.image_height,
                 size_mm: prof.size_mm, source: here, at: new Date().toISOString(),
                 ann_id: (prof.ann_id != null ? prof.ann_id : null),   // the outline it follows
+                holes: Array.isArray(prof.holes) ? prof.holes : [],      // traced inside it: cut through
                 rot: same ? (old.rot || 0) : 0, flip_h: same ? !!old.flip_h : false, flip_v: same ? !!old.flip_v : false };
     if(same && old.covers) rec.covers = old.covers;
+    if(same && old.no_holes) rec.no_holes = true;
     if(same && Number(old.scale) > 0){
       rec.scale = old.scale;
       if(old.scale_note) rec.scale_note = old.scale_note;
