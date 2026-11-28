@@ -37,6 +37,7 @@ photo ─► upload (Dash callback) ─► calibration_core.calibrate_image ─�
 | `solid_export.py` | Single-outline extrusions and covers, mesh checks (`mesh_report`), `manifold_tris` (weld + sliver repair), binary STL. |
 | `cad_export.py` | STEP (AP214 B-rep, one face per flat face) and OBJ writers. |
 | `circle_detection.py` | `detect_circles_hough`, `detect_circles_contour` (circularity metrics) and `export_to_dxf(geometry, filename, mm_per_px, image_height_px)` used by `/api/export/dxf`. Circle auto-detection is not wired into the page; the page's circles are drawn by the user. |
+| `event_log.py` | The diagnostics log: one JSON line per event in `logs/camscan-events.jsonl` (no photos), capped; the `_logged` decorator in `app.py` writes one per endpoint call. |
 | `tools/make_marker.py` | Generates the printable marker (`markers/`). |
 | `tools/make_wallet_card.py` | Generates the fold-over wallet marker card (`markers/camscan-wallet-card.svg`, served at `/markers/`). |
 
@@ -51,11 +52,12 @@ All take and return JSON unless noted; bad input is a 4xx with a reason, never a
 | `POST /api/outline/symmetric` | Average an outline with its mirror image. |
 | `POST /api/square_up` | Perspective from the ruler's edges (crop sent as `ruler_image`) or the part's sides. |
 | `POST /api/plane` | Homography for a face above/below the marker plane. |
-| `POST /api/export/part` | Build the multi-view part; `preview: true` for the dialog, else `format`: `stl` / `step` / `obj` (file response). |
+| `POST /api/export/part` | Build the multi-view part; `preview: true` for the dialog, else `format`: `stl` / `step` / `obj` (file response); `align: true` for ✨ Line up (`part_builder.auto_align`); `open_side: top` for a tray. |
 | `POST /api/export/stl` | A single extruded outline (or cover) as STL. |
 | `POST /api/export/dxf` | DXF of the measurements (needs ezdxf). |
 | `POST /api/submit` | Save (and e-mail) a multi-view submission. |
 | `GET /uploads/<name>` | The uploaded photos and their `.calibration.json`. |
+| `POST /api/log`, `GET /api/log/recent` | The page's events into the diagnostics log; the server's recent events back (off with `CAMSCAN_LOG_READ=0`). |
 | `POST /api/calibrate` | Calibrate a photo without opening it (the extras of a multi-photo pick); nothing is saved. |
 | `GET /markers/<name>` | The printable markers (`camscan-*.svg` / `.png` only). |
 
@@ -68,6 +70,8 @@ All take and return JSON unless noted; bad input is a 4xx with a reason, never a
 | `calib.part3d.js` | 🧩 view assignment, the Build 3D part dialog, its 3D canvas and the request it sends. |
 | `calib.job.js` | The job: photos + 3D views in IndexedDB (localStorage fallback), autosave, side switcher, Save/Load job, submission. |
 | `calib.simple.js` | Simple mode's guided card. |
+| `calib.guided.js` | Guided build: one card walks the job's photos as Top/Side/End — scale check, Trace in hand, "Use as …" — then Build with ✨ Line up (`window.CalibGuided`). |
+| `calib.log.js` | The page's diagnostics log (user actions, errors), posted to `/api/log`; Settings → Download diagnostics (`window.CalibLog`). |
 | `calib.batch.js` | Several photos at once: the first of a multi-photo pick (or drop) opens, the rest are calibrated via `/api/calibrate` and stored in the job (`window.CalibBatch`). |
 | `calib.quick.js` | Quick measure: one screen of lengths and hole diameters with their ± (`window.CalibQuick`). |
 | `calib.export.js` | PNG, JSON, CSV, DXF request, SVG. |

@@ -26,6 +26,17 @@ to the full tool with the measurements kept.
     The back says how to shoot.
 
 --------------------------------------------------------------------------------
+DIAGNOSTICS: SENDING BACK WHAT HAPPENED
+--------------------------------------------------------------------------------
+CamScan keeps a log of what it was asked and how it came out — scales set and how, traces
+(points, holes, hints, timings), tidy steps, undo, views assigned, 3D builds (sizes, fits,
+warnings, volume), Line up, errors — never the photos. Settings → "🧾 Download diagnostics"
+saves it as one file to send for improving the program; tick "include the photos" to let
+the run be repeated exactly (a bigger file). The server's half is also in
+logs/camscan-events.jsonl (capped at 5 MB; CAMSCAN_LOG=0 turns it off, CAMSCAN_LOG_READ=0
+keeps the page from reading it back, CAMSCAN_LOG_DIR moves it).
+
+--------------------------------------------------------------------------------
 QUICK START: PHOTOS TO 3D PART
 --------------------------------------------------------------------------------
 1) Per view (top, side, end): lay a ruler FLAT ON that face; shoot square-on, ~0.5 m back.
@@ -169,6 +180,19 @@ is built from several outlines instead of one, each traced on whichever photo sh
      the preview's X / Y / Z marker matches its axes (X along the length, Z up). Fusion set to
      Y up shows a Z-up file lying on its back: Preferences → General → Default modeling
      orientation → Z up.
+  GUIDED BUILD: picked several photos at once? "🪄 Make the part" (in the message that
+  counts them in, or at the top of Build 3D part) walks them one card at a time: say which
+  view each is (Top, Side, End or Skip), set its scale if the card says so, trace it (Trace
+  is ready: drag a box round the part or tap it), check it, then "Use as Top ▸" opens the
+  next photo. After the last, Build 3D part opens with the views lined up.
+  ✨ LINE UP (Build 3D part, on the 3D view): turns and flips the Side and End to agree
+  with the Top — a photo taken in portrait, a profile upside down. Often more than one
+  arrangement fits every outline (a Side flipped end for end is another valid part, and no
+  outline can say which), and it then says how many: press ✨ Line up again to step through
+  them and keep the one that matches your photos. Those standing on a flat base come first.
+  OPEN ON TOP: with a wall, tick "Open on top" for a tray, basket or bin — the base is a
+  solid floor and the top is open, and it downloads as it sits, base on the bed. Unticked,
+  a hollow part is a cover, open underneath, as before.
   HOLES: the holes traced inside a view's outline — the slots and openings a trace finds
   (shown in orange), or any closed outline or circle drawn wholly inside it — are cut
   straight through the part along that view's direction: a hole in a silhouette is a line of

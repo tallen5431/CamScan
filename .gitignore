@@ -52,3 +52,6 @@ dist/
 
 # Claude Code session-local artifacts (keep hooks/settings, drop runtime locks)
 .claude/scheduled_tasks.lock
+
+# Diagnostics log (event_log.py)
+logs/

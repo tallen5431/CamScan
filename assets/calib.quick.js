@@ -207,6 +207,9 @@
   }
   function exit(){
     var o = overlay();
+    // What was measured, and how sure (the ± check against true sizes reads this back).
+    try{ if(window.CalibLog && o) window.CalibLog.add('quick', { scale: o.scaleBasis && o.scaleBasis() ? o.scaleBasis().source : null,
+      values: rows(o).map(function(r){ return r.tag + ': ' + (r.kind ? r.kind + ' ' : '') + r.value; }) }); }catch(e){}
     document.body.classList.remove('camscan-quick');
     if(panel){ panel.remove(); panel = null; }
     sig = null; armedKey = null;

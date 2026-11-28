@@ -142,9 +142,13 @@
           var msg = added + ' more photo' + (added === 1 ? '' : 's') + ' added to the part' +
                     (failed.length ? '; not added: ' + failed.join(', ') : '') +
                     '. Switch photos with Sides at the top, or the photo list.';
-          var acts = (J && J.open) ? [{ label: '🗂 Photos', fn: function(){ J.open(); } }] : null;
+          var acts = (J && J.open) ? [{ label: '🗂 Photos', fn: function(){ J.open(); } }] : [];
+          // Several photos of one part: the guided build turns them into the part, one card.
+          if(added && window.CalibGuided) acts.unshift({ label: '🪄 Make the part', fn: function(){ window.CalibGuided.start(); } });
+          if(!acts.length) acts = null;
           if(t && t.update){ t.update(msg, failed.length ? 'warn' : 'ok', acts); setTimeout(t.dismiss, 9000); }
           else toast(msg, { autoMs: 9000 });
+          if(window.CalibLog) window.CalibLog.add('batch', { added: added, failed: failed.length, total: total });
           total = 0; added = 0; failed = [];
           return;
         }

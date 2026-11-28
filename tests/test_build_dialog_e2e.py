@@ -438,7 +438,7 @@ def _phone(browser, notes):
 
     # 4b. Finger-sized targets.
     small = pg.evaluate("""(()=>{const bad=[]; const r=e=>e.getBoundingClientRect();
-      document.querySelectorAll('#cal-part-card label:has(input[type=checkbox])').forEach(e=>{ if(r(e).height<44) bad.push('check '+r(e).height); });
+      document.querySelectorAll('#cal-part-card label:has(input[type=checkbox])').forEach(e=>{ if(e.offsetParent && r(e).height<44) bad.push('check '+r(e).height); });
       document.querySelectorAll('[data-view3d]').forEach(e=>{ if(r(e).height<40) bad.push('chip '+r(e).height); });
       document.querySelectorAll('#cal-part-card [id^=cal-part-row-] button').forEach(e=>{ if(r(e).height<44||r(e).width<44) bad.push('row '+r(e).width+'x'+r(e).height); });
       const x=document.querySelector("#cal-part-panel button[aria-label='Close']"); if(r(x).height<44||r(x).width<44) bad.push('close');

@@ -1300,6 +1300,38 @@
     clearPartView: clearPartView,
     savePart: function(){ saveSoon(); },
     addView: addView,
+    // The guided build (calib.guided.js): the photos that can be opened, and opening one.
+    photos: function(){ return reloadableViews().map(function(o){ return { i: o.i, label: o.v.label || ('View ' + (o.i + 1)), roles: entryRoles(o.v) }; }); },
+    openView: function(i){ openViewForEditing(i); },
+    openIndex: function(){ return currentOpenIndex(); },
+    // For Download diagnostics (calib.log.js): the job as Save job writes it (photos and all),
+    // and a summary with no photos — what each view is, its scale and outlines, the 3D part.
+    bundle: function(){
+      syncOpenView();
+      return { kind:'camscan.job', version:1, id:job.id, createdAt:job.createdAt, savedAt:new Date().toISOString(),
+               brief:job.brief, views:exportViews(true), part3d:exportPart() };
+    },
+    summary: function(){
+      var p = part();
+      return {
+        views: job.views.map(function(v){
+          var st = v.restore || {}, cal = st.calib || {}, ann = st.ann || [];
+          return { label: v.label, roles: entryRoles(v), size: [st.w || null, st.h || null], scale: v.scale || null,
+                   markers: (cal.markers || []).length, marker_usable: cal.calibration_usable !== false && (cal.markers || []).length > 0,
+                   manual: !!(st.manual && (st.manual.mmPerPx || st.manual.homography)),
+                   outlines: ann.filter(function(a){ return a.type === 'polyline' && a.closed; }).map(function(a){ return (a.pts || []).length; }),
+                   circles: ann.filter(function(a){ return a.type === 'circle'; }).length,
+                   lengths: ann.filter(function(a){ return a.type === 'segment'; }).length,
+                   measurements: (v.measurements || []).slice(0, 40) };
+        }),
+        part3d: { opts: p.opts, views: Object.keys(p.views).reduce(function(o, r){
+          var w = p.views[r];
+          o[r] = { size_mm: w.size_mm, points: (w.points || []).length, holes: (w.holes || []).length, no_holes: !!w.no_holes,
+                   rot: w.rot || 0, flip_h: !!w.flip_h, flip_v: !!w.flip_v, scale: w.scale || null, covers: w.covers || null,
+                   orphan: !!w.orphan, unscaled: !!w.unscaled, photo_removed: !!w.photo_removed };
+          return o; }, {}) }
+      };
+    },
     // Photos stored without being opened (the extra photos of a multi-photo pick, see
     // calib.batch.js): each a full view record with its restore snapshot. Each is named
     // "View n" unless it has a label; false when the store refused them.

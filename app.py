@@ -21,6 +21,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix  # NEW: respect X-Forwarded-*
 from werkzeug.exceptions import RequestEntityTooLarge
 
 from calibration_core import calibrate_image, save_outputs
+from event_log import log_event, recent as log_recent, Timer
 
 APP_PORT = int(os.getenv("PORT", "8059"))
 APP_HOST = os.getenv("HOST", "0.0.0.0")
@@ -172,6 +173,114 @@ def _json_body():
 
 
 server = Flask(__name__)
+
+
+# --- Diagnostics log (event_log.py) ---------------------------------------------------------
+# Each endpoint below that matters for a part — trace, tidy, square up, calibrate, build —
+# logs one line: the request's shape (counts, flags, sizes — never the photo) and how it came
+# out (ok or the reason, counts, sizes, scores, ms). Settings → Download diagnostics on the page
+# saves these with its own log, for reading back what happened on a run with real photos.
+def _scalars(d, skip=("image", "points", "raw", "contents")):
+    """The small facts of a JSON object: scalars as they are, lists by length."""
+    out = {}
+    for k, v in (d or {}).items():
+        if k in skip:
+            continue
+        if v is None or isinstance(v, (bool, int, float)):
+            out[k] = v
+        elif isinstance(v, str):
+            out[k] = v[:300]
+        elif isinstance(v, (list, tuple)):
+            out[k + "_n"] = len(v)
+    return out
+
+
+def _logged(kind, req=None, resp=None):
+    """Log one line per call: req(data) and resp(json_body, response) add their facts."""
+    import functools
+
+    def deco(fn):
+        @functools.wraps(fn)
+        def wrap(*a, **k):
+            t = Timer()
+            out = fn(*a, **k)
+            try:
+                from flask import make_response
+                r = make_response(out)
+                body = r.get_json(silent=True) if r.is_json else None
+                fields = {"status": r.status_code, "ms": t.ms()}
+                if req:
+                    fields.update(req(_json_body()) or {})
+                if resp:
+                    fields.update(resp(body, r) or {})
+                elif isinstance(body, dict):
+                    fields.update(_scalars(body))
+                elif r.status_code >= 400:
+                    fields["error"] = r.get_data(as_text=True)[:300]
+                log_event(kind, **fields)
+                return r
+            except Exception:
+                return out
+        return wrap
+    return deco
+
+
+def _trace_req(d):
+    return {"seed": d.get("seed") is not None, "roi": d.get("roi") is not None,
+            "fg": len(d.get("fg") or []) if isinstance(d.get("fg"), list) else 0,
+            "bg": len(d.get("bg") or []) if isinstance(d.get("bg"), list) else 0,
+            "exclude": len(d.get("exclude") or []) if isinstance(d.get("exclude"), list) else 0,
+            "ruler": bool(d.get("ruler")), "simplify": d.get("simplify")}
+
+
+def _trace_resp(b, r):
+    b = b or {}
+    return {"ok": b.get("ok"), "error": b.get("error"), "hint": b.get("hint"),
+            "points_n": len(b.get("points") or []), "holes_n": len(b.get("holes") or []),
+            "warnings": b.get("warnings"), "ruler_filled": b.get("ruler_filled"),
+            "weak_n": len(b.get("weak") or [])}
+
+
+def _outline_req(d):
+    return {"mode": d.get("mode"), "axis": d.get("axis"), "points_n": len(d.get("points") or []),
+            "box": d.get("box") is not None, "has_image": bool(d.get("image"))}
+
+
+def _part_req(d):
+    views = d.get("views") if isinstance(d.get("views"), dict) else {}
+    vv = {}
+    for role, v in views.items():
+        if isinstance(v, dict):
+            vv[role] = {"points_n": len(v.get("points") or []), "holes_n": len(v.get("holes") or []),
+                        "rot": v.get("rot"), "flip_h": v.get("flip_h"), "flip_v": v.get("flip_v"),
+                        "scale": v.get("scale"), "covers": v.get("covers")}
+    return {"views": vv, "preview": bool(d.get("preview")), "format": d.get("format"), "align": bool(d.get("align")),
+            "depth_mm": d.get("depth_mm"), "wall_mm": d.get("wall_mm"), "open_side": d.get("open_side"),
+            "known_mm": d.get("known_mm"), "axis_source": d.get("axis_source"), "ends": d.get("ends"),
+            "section": d.get("section"), "mirror": d.get("mirror"), "upside_down": d.get("upside_down")}
+
+
+def _part_resp(b, r):
+    import json as _j
+    info = None
+    if isinstance(b, dict):
+        info = b.get("info")
+        out = {"ok": b.get("ok"), "error": b.get("error"), "detail": b.get("detail"),
+               "measured_mm": b.get("measured_mm"), "aligned": b.get("aligned"), "align_score": b.get("score"),
+               "align_before": b.get("before")}
+    else:
+        out = {"ok": r.status_code == 200}
+        if r.status_code >= 400:
+            out["error"] = r.get_data(as_text=True)[:300]
+        try:
+            info = _j.loads(r.headers.get("X-CamScan-Info") or "null")
+        except ValueError:
+            info = None
+    if isinstance(info, dict):
+        out["info"] = {k: info.get(k) for k in ("kind", "size_mm", "volume_mm3", "triangles", "fits", "warnings",
+                                                 "holes_cut", "deskew", "bed_contact", "plate_down", "orientation",
+                                                 "open_side", "measured_mm", "flattened_mm") if k in info}
+    return out
 # Enforce max upload size
 server.config["MAX_CONTENT_LENGTH"] = MAX_CONTENT_BYTES
 
@@ -562,6 +671,9 @@ def on_upload(contents, filename):
     # "1 marker, 40 mm" there is exactly the dressed-up success this branch exists to avoid,
     # so an unconfirmed detection takes the same honest path as finding nothing at all.
     usable = cal.get("calibration_usable", n_markers > 0)
+    log_event("upload", width=int(img.shape[1]), height=int(img.shape[0]), markers_n=n_markers,
+              usable=bool(usable), confidence=confidence, marker_mm=cal.get("marker_size_mm"),
+              focal_source=(cal.get("camera") or {}).get("focal_source"))
     if n_markers == 0 or confidence == "none" or not usable:
         found_something = n_markers > 0 and not usable
         # Kept short: it sits over the photo while the user does the very thing it asks for,
@@ -600,6 +712,7 @@ def downloads(fname):
 
 
 @server.route("/api/calibrate", methods=["POST"])
+@_logged("calibrate", resp=lambda b, r: {"ok": (b or {}).get("ok"), "error": (b or {}).get("error"), "width": (b or {}).get("width"), "height": (b or {}).get("height"), "markers_n": len(((b or {}).get("calib") or {}).get("markers") or []), "usable": ((b or {}).get("calib") or {}).get("calibration_usable"), "confidence": ((b or {}).get("calib") or {}).get("calibration_confidence"), "focal_source": (((b or {}).get("calib") or {}).get("camera") or {}).get("focal_source")})
 def api_calibrate():
     """Calibrate a photo without opening it: the extra photos of a multi-photo pick.
 
@@ -647,6 +760,37 @@ def api_calibrate():
         cal["marker_size_mm"] = float(EDGE_MM_DEFAULT)
     cal["image"] = None
     return jsonify(ok=True, calib=cal, width=int(img.shape[1]), height=int(img.shape[0]))
+
+
+@server.route("/api/log", methods=["POST"])
+def api_log():
+    """The page's own events (calib.log.js), into the same log: { events: [{kind, ...}] }."""
+    from flask import jsonify
+    data = _json_body()
+    evs = data.get("events")
+    if not isinstance(evs, list):
+        return jsonify(ok=False, error="No events."), 400
+    n = 0
+    for e in evs[:200]:
+        if isinstance(e, dict) and isinstance(e.get("kind"), str):
+            f = {k: v for k, v in e.items() if k not in ("kind", "src", "t")}
+            log_event(e["kind"], src="page", page_t=e.get("t"), **f)
+            n += 1
+    return jsonify(ok=True, logged=n)
+
+
+@server.route("/api/log/recent", methods=["GET"])
+def api_log_recent():
+    """The last events of the server's log, for Download diagnostics. CAMSCAN_LOG_READ=0 hides
+    them (a public deployment); the page then saves its own log alone."""
+    from flask import jsonify, request
+    if os.getenv("CAMSCAN_LOG_READ", "1") == "0":
+        return jsonify(ok=False, error="Reading the server log is turned off here."), 403
+    try:
+        n = max(1, min(5000, int(request.args.get("n", 1000))))
+    except (TypeError, ValueError):
+        n = 1000
+    return jsonify(ok=True, events=log_recent(n))
 
 
 MARKERS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "markers")
@@ -770,6 +914,7 @@ def _points_mm(pts, mm_per_px, image_height):
 
 
 @server.route("/api/export/stl", methods=["POST"])
+@_logged("export_stl", req=lambda d: {"geometry_n": len(d.get("geometry") or []) if isinstance(d.get("geometry"), list) else 0}, resp=lambda b, r: {"ok": r.status_code == 200, "kind": r.headers.get("X-CamScan-Kind"), "volume_mm3": r.headers.get("X-CamScan-Volume-MM3"), "error": (r.get_data(as_text=True)[:300] if r.status_code >= 400 else None)})
 def export_stl():
     """A watertight 3D solid, ready to slice and print.
 
@@ -925,6 +1070,7 @@ def _num(value, default=None):
 
 
 @server.route("/api/export/part", methods=["POST"])
+@_logged("part", req=_part_req, resp=_part_resp)
 def export_part():
     """A part built from several traced views — see part_builder.
 
@@ -934,7 +1080,8 @@ def export_part():
                      cavity: {..same.., view, align, open, depth_mm} },
             depth_mm, clearance_mm, wall_mm, mirror, upside_down, preview, format: stl|step|obj,
             known_mm: {length, width, height}, axis_source: {length|width|height: view},
-            ends: {slope_deg, radius_mm} }
+            ends: {slope_deg, radius_mm}, open_side: below|top (a hollow part: a cover, or a tray),
+            align: true (✨ Line up: the Side/End orientations instead of a part) }
 
     Each outline arrives exactly as the DXF/STL exports send it and goes through the same
     pixel->mm rule (_points_mm). `source` identifies the photo an outline was traced on: a
@@ -1041,6 +1188,21 @@ def export_part():
     except (TypeError, ValueError, OverflowError) as e:
         return f"Invalid input: {e}", 400
 
+    if data.get("align"):
+        # ✨ Line up views: the Side/End rotation and flip that agree best with the Top.
+        from part_builder import auto_align
+        try:
+            res = auto_align(views, depth_mm=depth_mm, known_mm=known_mm, axis_source=axis_source,
+                             ends=ends, section=section)
+        except PartError as e:
+            return jsonify(ok=False, error=str(e)), 422
+        except Exception as e:
+            print(f"[Part] align error: {e}")
+            return jsonify(ok=False, error="Lining up the views failed."), 500
+        return jsonify(ok=True, aligned=res["views"], score=res["score"], before=res["before"],
+                       coverage=res["coverage"], tried=res["tried"], changed=res["changed"],
+                       arrangements=res["arrangements"], ties=res["ties"])
+
     preview = bool(data.get("preview"))
     # STL for the printer; STEP and OBJ for CAD, where the part has to be EDITED — see
     # cad_export: one face per flat face of the part instead of one per triangle.
@@ -1054,7 +1216,8 @@ def export_part():
                          wall_mm=wall_mm, mirror=bool(data.get("mirror")),
                          upside_down=bool(data.get("upside_down")), preview=preview,
                          known_mm=known_mm, axis_source=axis_source, ends=ends,
-                         for_print=preview or fmt == "stl", section=section)
+                         for_print=preview or fmt == "stl", section=section,
+                         open_side=("top" if data.get("open_side") == "top" else "below"))
     except PartError as e:
         detail = getattr(e, "detail", None)
         if preview:
@@ -1109,6 +1272,7 @@ def export_part():
 
 
 @server.route("/api/plane", methods=["POST"])
+@_logged("plane", req=lambda d: {"height_mm": d.get("height_mm")})
 def api_plane():
     """Homography for a plane parallel to the marker's, `height_mm` above it.
 
@@ -1204,6 +1368,7 @@ def _pos_from(d, key):
 
 
 @server.route("/api/trace", methods=["POST"])
+@_logged("trace", req=_trace_req, resp=_trace_resp)
 def api_trace():
     """Auto-trace a part outline from a seed tap.
 
@@ -1370,6 +1535,7 @@ def api_trace():
 
 
 @server.route("/api/outline/straighten", methods=["POST"])
+@_logged("outline", req=_outline_req)
 def api_straighten():
     """Straighten a traced outline onto the part's edges (see outline_cleanup.py).
 
@@ -1456,6 +1622,7 @@ def api_straighten():
 
 
 @server.route("/api/outline/symmetric", methods=["POST"])
+@_logged("symmetric", req=_outline_req)
 def api_symmetric():
     """Make an outline symmetric about its long or short axis (see outline_cleanup).
 
@@ -1488,6 +1655,7 @@ def api_symmetric():
 
 
 @server.route("/api/square_up", methods=["POST"])
+@_logged("square_up", req=lambda d: {"reference": d.get("reference"), "has_ruler_image": bool(d.get("ruler_image")), "points_n": len(d.get("points") or []) if isinstance(d.get("points"), list) else 0})
 def api_square_up():
     """Perspective from two edges that are parallel on the part — see square_up.py.
 

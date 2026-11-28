@@ -745,6 +745,17 @@ window.CalibUI = (function(){
       pmLabel.appendChild(pmChk); pmLabel.appendChild(document.createTextNode(' Show ± (how sure) on lengths and diameters'));
       dispBody.appendChild(pmLabel);
 
+      // Diagnostics (calib.log.js): one file to send back after a run on real photos.
+      const diagRow = document.createElement('div'); diagRow.style.cssText = 'display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:6px 0;';
+      const diagBtn = document.createElement('button'); diagBtn.type = 'button'; diagBtn.id = 'cal-set-diag';
+      diagBtn.textContent = '🧾 Download diagnostics';
+      diagBtn.style.cssText = 'min-height:40px;padding:6px 12px;border-radius:9px;cursor:pointer;background:#151c21;color:#cfe6ee;border:1px solid #29414c;font:600 13px Segoe UI,system-ui,sans-serif;';
+      const diagPh = document.createElement('input'); diagPh.type = 'checkbox'; diagPh.id = 'cal-set-diag-photos';
+      const diagPhL = document.createElement('label'); diagPhL.appendChild(diagPh); diagPhL.appendChild(document.createTextNode(' include the photos (bigger file — lets the run be repeated exactly)'));
+      diagBtn.onclick = () => { if (window.CalibLog) window.CalibLog.download({ photos: diagPh.checked }); };
+      diagRow.append(diagBtn, diagPhL);
+      dispBody.appendChild(diagRow);
+
       // A fresh trace is tidied straight away (Refine); off, it is left as traced.
       const tidyLabel = document.createElement('label');
       const tidyChk = document.createElement('input'); tidyChk.type = 'checkbox'; tidyChk.id = 'cal-set-autotidy';

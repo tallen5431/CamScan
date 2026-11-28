@@ -359,6 +359,58 @@
     render();
     try{ document.dispatchEvent(new CustomEvent('camscan-job-changed')); }catch(e){}   // top-bar 🧩 count
   }
+  // ---- ✨ Line up views (part_builder.auto_align) ------------------------------------------
+  // The server builds every way the Side and End can lie against the Top and returns the
+  // arrangements that fill every outline, likeliest first. Often several do — a Side flipped
+  // end for end is another valid part, which no silhouette can rule out — so a second press
+  // steps to the next of them, to compare with the photos in the 3D view.
+  var _arr = null, _lineMsg = null;
+  function viewsSig(p){
+    return JSON.stringify(['top', 'side', 'end'].map(function(r){ var v = p.views[r]; return v ? [r, (v.points || []).length, v.size_mm, v.ann_id] : null; }));
+  }
+  function applyArr(p, views){
+    Object.keys(views || {}).forEach(function(r){
+      var v = p.views[r]; if(!v) return;
+      v.rot = views[r].rot || 0; v.flip_h = !!views[r].flip_h; v.flip_v = !!views[r].flip_v;
+    });
+  }
+  function lineUp(btn){
+    var job = J(); if(!job) return;
+    var p = job.part();
+    if(['top', 'side', 'end'].filter(function(r){ return p.views[r]; }).length < 2){
+      setStatus('Line up needs two views or more (Top with a Side or End).', true); return;
+    }
+    var sig = viewsSig(p);
+    if(_arr && _arr.sig === sig && _arr.n > 1){
+      _arr.i = (_arr.i + 1) % _arr.n;
+      applyArr(p, _arr.list[_arr.i].views);
+      _lineMsg = 'Arrangement ' + (_arr.i + 1) + ' of ' + _arr.n + ': they all fit the outlines — compare the 3D view with ' +
+                 'your photos (which end is which). ✨ Line up again for the next.';
+      job.savePart(); render();
+      if(window.CalibLog) window.CalibLog.add('align_step', { i: _arr.i + 1, of: _arr.n });
+      return;
+    }
+    if(btn){ btn.disabled = true; btn.textContent = '✨ Lining up…'; }
+    var b = body(false); b.align = true;
+    fetch(apiUrl('api/export/part'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b) })
+      .then(function(r){ return r.json().catch(function(){ return { ok: false, error: 'server error ' + r.status }; }); })
+      .then(function(j){
+        if(!j || !j.ok){ setStatus((j && j.error) || 'Could not line the views up.', true); return; }
+        var likely = (j.arrangements || []).filter(function(a){ return a.likely; });
+        var list = likely.length ? likely : (j.arrangements || []);
+        var at = list.findIndex(function(a){ return JSON.stringify(a.views) === JSON.stringify(j.aligned); });
+        _arr = { sig: sig, list: list, n: Math.max(1, list.length), i: Math.max(0, at) };
+        applyArr(p, j.aligned);
+        var changed = (j.changed || []).map(function(r){ return LABEL[r]; });
+        _lineMsg = (changed.length ? 'Lined up: turned the ' + changed.join(' and ') + '.' : 'The views already line up.') +
+                   (_arr.n > 1 ? ' They fit together ' + _arr.n + ' ways — ✨ Line up again to step through them and keep the one ' +
+                                 'that matches your photos.' : '');
+        if(window.CalibLog) window.CalibLog.add('align', { changed: j.changed, ways: _arr.n, score: j.score, before: j.before });
+        job.savePart(); render();
+      }, function(){ setStatus('Line up needs the server — try again.', true); })
+      .then(function(){ if(btn){ btn.disabled = false; btn.textContent = '✨ Line up'; } });
+  }
+
   function body(preview){
     sync();
     var p = J().part(), o = p.opts, views = {};
@@ -371,6 +423,7 @@
     var out = { views: views, depth_mm: o.depth || null,
                 clearance_mm: (o.clearance != null && o.clearance !== '') ? o.clearance : 0.4,
                 wall_mm: o.wall || null, mirror: !!o.mirror, upside_down: !!o.upside_down, preview: !!preview };
+    if(o.wall && o.open_side === 'top') out.open_side = 'top';
     // Sizes measured on the part itself, which the views are scaled to.
     var known = {};
     ['length', 'width', 'height'].forEach(function(ax){ var x = o.known && Number(o.known[ax]); if(x > 0) known[ax] = x; });
@@ -549,8 +602,17 @@
     sub.style.cssText = 'font-size:12.5px;color:#9fb2bb;margin-bottom:10px;line-height:1.45;';
     // Lining views up means nothing until there are two of them.
     sub.textContent = 'Each view is a traced outline, from whichever photo shows it best (select an outline, then 🧩 Use in 3D part). ' +
-      (nViews >= 2 ? 'The part keeps only what every view agrees is material. Use ⟲ / ⇋ / ⇵ until the outlines below line up.' : '');
+      (nViews >= 2 ? 'The part keeps only what every view agrees is material. ✨ Line up turns the views to agree (or use ⟲ / ⇋ / ⇵).' : '');
     card.appendChild(sub);
+    // Photos in the part but under two views: the guided build walks them, Top, Side, End.
+    var nPhotos = (job.photos ? job.photos().length : 0);
+    if(nViews < 2 && nPhotos >= 2 && window.CalibGuided){
+      var gb = document.createElement('button'); gb.type = 'button'; gb.id = 'cal-part-guided';
+      gb.textContent = '🪄 Guided build — use my ' + nPhotos + ' photos as Top, Side, End';
+      gb.style.cssText = 'min-height:44px;width:100%;margin:0 0 8px;border-radius:10px;cursor:pointer;background:#00d4ff;color:#000;border:none;font:700 14px Segoe UI,system-ui,sans-serif;';
+      gb.onclick = function(){ close(); window.CalibGuided.start(); };
+      card.appendChild(gb);
+    }
 
     ROLES.forEach(function(r){
       var v = p.views[r[0]];
@@ -578,7 +640,7 @@
          : (v && v.ann_id != null ? '<br><span style="font-size:11.5px;color:#7f9aa5;">follows its outline' +
             (v.updated ? ' · updated ' + esc(new Date(v.updated).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'})) : '') + '</span>' : '')) +
         (nHoles ? '<br><button type="button" data-act="holes" data-role="' + r[0] + '" aria-pressed="' + (!v.no_holes) + '" ' +
-                  'style="min-height:30px;margin-top:3px;padding:3px 9px;border-radius:7px;cursor:pointer;font-size:12px;' +
+                  'style="min-height:44px;margin-top:3px;padding:3px 10px;border-radius:8px;cursor:pointer;font-size:12.5px;' +
                   (v.no_holes ? 'background:#151515;color:#9fb2bb;border:1px solid #2a3540;' : 'background:#10262e;color:#9fe6c2;border:1px solid #2b5560;') + '">' +
                   (v.no_holes ? '☐ ' : '☑ ') + 'Cut its ' + nHoles + ' hole' + (nHoles === 1 ? '' : 's') + ' through</button>' : '') +
         (mirrorTop ? '<br><span data-mirror-top="1" style="font-size:12px;color:#f3c969;">⚠ flipped: the part is now a mirror image of the photo — ' +
@@ -657,7 +719,21 @@
       bt.onclick = function(){ setView3d(b[0]); };
       bar3.appendChild(bt);
     });
+    if(nViews >= 2){
+      var lu = document.createElement('button'); lu.type = 'button'; lu.id = 'cal-part-lineup'; lu.textContent = '✨ Line up';
+      lu.title = 'Turn and flip the Side and End to agree with the Top';
+      lu.style.cssText = 'min-height:40px;padding:3px 12px;border-radius:7px;background:#00d4ff;color:#000;border:none;font-weight:700;font-size:12px;cursor:pointer;';
+      lu.onclick = function(){ lineUp(lu); };
+      bar3.appendChild(lu);
+    }
     v3.appendChild(bar3);
+    // Line up's word on the arrangement shown, while the views are still the ones it lined up.
+    if(_lineMsg && _arr && _arr.sig === viewsSig(p)){
+      var ln = document.createElement('div'); ln.id = 'cal-part-lineup-note'; ln.textContent = _lineMsg;
+      ln.style.cssText = 'position:absolute;left:10px;right:10px;top:52px;font-size:12px;line-height:1.4;color:#9fe6c2;' +
+        'background:rgba(11,16,19,.85);border:1px solid #23414a;border-radius:8px;padding:5px 8px;pointer-events:none;';
+      v3.appendChild(ln);
+    }
     var hint3 = document.createElement('div'); hint3.id = 'cal-part-3d-hint';
     hint3.style.cssText = 'position:absolute;right:10px;bottom:6px;font-size:11px;color:#6f8791;pointer-events:none;';
     hint3.textContent = hintTxt;
@@ -681,7 +757,7 @@
     if(note){
       fDepth.el.style.borderColor = '#f3c969'; fDepth.el.style.boxShadow = '0 0 0 2px rgba(243,201,105,.35)';
     }
-    var fWall = field('Hollow — wall (mm), open underneath', 'cal-part-wall', o.wall, { placeholder: 'solid' });
+    var fWall = field('Hollow — wall (mm)', 'cal-part-wall', o.wall, { placeholder: 'solid' });
     opts.append(fDepth.wrap, fWall.wrap);
     var cav = null;
     if(p.views.cavity){
@@ -732,13 +808,18 @@
     var flags = document.createElement('div'); flags.style.cssText = 'display:flex;flex-wrap:wrap;gap:0 16px;margin:4px 0 8px;';
     var cMirror = check('Mirror — the matching part for the other side', 'cal-part-mirror', o.mirror);
     var cUpside = check('Upside down for printing', 'cal-part-upside', o.upside_down);
+    // Hollow: open underneath (a cover over something) or on top (a tray, a basket, a bin).
+    var cOpenTop = check('Open on top — a tray, basket or bin (not a cover)', 'cal-part-opentop', o.open_side === 'top');
     // A cover already downloads plate-down, open side up — ready to print. Ticking a box
     // called "Upside down for printing" turned it open side down over a deck that then needed
     // supports; with a wall, say what ticking it really does.
     function upsideLabel(){
-      cUpside.text.textContent = num(fWall.el) ? 'Turn over: open side down (needs supports)' : 'Upside down for printing';
+      var walled = !!num(fWall.el);
+      cUpside.text.textContent = walled ? (cOpenTop.el.checked ? 'Turn over: base up (needs supports)' : 'Turn over: open side down (needs supports)')
+                                        : 'Upside down for printing';
+      cOpenTop.wrap.style.display = walled ? 'flex' : 'none';
     }
-    flags.append(cMirror.wrap, cUpside.wrap);
+    flags.append(cMirror.wrap, cOpenTop.wrap, cUpside.wrap);
     card.appendChild(flags);
     if(note) card.appendChild(v3);
 
@@ -747,6 +828,7 @@
     function sync(){
       o.depth = num(fDepth.el); o.wall = num(fWall.el);
       o.mirror = cMirror.el.checked; o.upside_down = cUpside.el.checked;
+      if(cOpenTop.el.checked) o.open_side = 'top'; else delete o.open_side;
       var k = {};
       fKnown.forEach(function(f, i){ var v = num(f.el); if(v) k[['length', 'width', 'height'][i]] = v; });
       if(Object.keys(k).length) o.known = k; else delete o.known;
@@ -766,7 +848,7 @@
       upsideLabel();
       job.savePart(); schedulePreview();
     }
-    [fDepth.el, fWall.el, cMirror.el, cUpside.el].concat(fKnown.map(function(f){ return f.el; }))
+    [fDepth.el, fWall.el, cMirror.el, cUpside.el, cOpenTop.el].concat(fKnown.map(function(f){ return f.el; }))
       .concat(fSlope ? [fSlope.el, fRad.el] : [])
       .concat(fSecRad ? [fSecRad.el, fDraft.el] : [])
       .concat(cav ? [cav.view.el, cav.clr.el, cav.open.el, cav.dep.el, cav.align.el] : [])
@@ -1355,6 +1437,8 @@
 
   window.CalibPart3D = { open: open, pick: pick, assign: assign, body: body, assigned: assigned, move: move,
                          sync: sync, syncSoon: syncSoon,
+                         // ✨ Line up (the dialog open); the guided build calls it at the end.
+                         lineUp: function(){ lineUp(document.getElementById('cal-part-lineup')); },
                          // The dialog's pure rules, for tests/unit_p2_build_dialog.py.
                          _rules: { bedLine: bedLine, fitsBed: fitsBed, assignWarning: assignWarning, mismatchOf: mismatchOf,
                                    viewSize: viewSize, missingNote: missingNote, describe: describe,

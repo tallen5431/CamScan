@@ -385,16 +385,22 @@ def _hollow(solid, vs, size, wall: float, info: Dict[str, Any]):
     return shell
 
 
-def _shell_note(wall: float) -> str:
-    return "Hollow, {:.1f} mm walls, open underneath".format(wall)
+def _shell_note(wall: float, open_top: bool = False) -> str:
+    return "Hollow, {:.1f} mm walls, open {}".format(wall, "on top" if open_top else "underneath")
 
 
-def _orientation(shell: bool, turned: bool, for_print: bool, flat_ok: bool = True) -> str:
+def _orientation(shell: bool, turned: bool, for_print: bool, flat_ok: bool = True, open_top: bool = False) -> str:
     """Which way up the file is, in words — the same words whatever made it that way.
 
     `flat_ok` False: the deck does not sit on the bed (see the bed-contact check). The status
     said "ready to print (no supports)" right under "Only 2% of the deck lies on the bed",
     and a 700 mm print started on that comes loose."""
+    if shell and open_top:
+        # A tray or basket: it prints as it sits, base on the bed, open side up.
+        if turned:
+            return "upside down — open side down, base up (needs supports)" if for_print else "upside down, open side down"
+        return ("base down, open side up — ready to print (no supports)" if for_print
+                else "as it sits (Z up), open side up")
     if shell:
         if turned:
             if for_print and not flat_ok:
@@ -629,6 +635,135 @@ def _ccw(p: np.ndarray) -> np.ndarray:
 _WELD_MM = 0.01
 
 
+# --- Line up the views (auto_align) ------------------------------------------------------
+def _coverage(solid, vs) -> Dict[str, float]:
+    """How much of each view's outline the built part fills, seen from that view (0-1). With
+    the views lined up, the part's silhouette from each side IS that side's outline; a view
+    turned or flipped wrongly is cut away by the others, and its silhouette comes up short."""
+    out = {}
+    for role, view in vs.items():
+        a_out = _cross_section(view.pts).area()
+        if a_out <= 0:
+            continue
+        a_sil = _to_view_plane(solid, role).project().area()
+        out[role] = min(1.0, a_sil / a_out)
+    return out
+
+
+def _shape_key(solid):
+    """A fingerprint of the built shape, so arrangements that build the same part (a
+    symmetric profile flipped) count once: its volume and where its silhouette lies in each
+    of the three views (each polygon's area-weighted centre)."""
+    key = [round(solid.volume(), 0)]
+    for role in ROLES:
+        cx = cy = a = 0.0
+        for poly in _to_view_plane(solid, role).project().to_polygons():
+            q = np.asarray(poly, float)
+            x, y = q[:, 0], q[:, 1]
+            x2, y2 = np.roll(x, -1), np.roll(y, -1)
+            cr = x * y2 - x2 * y
+            pa = cr.sum() / 2.0
+            if abs(pa) < 1e-9:
+                continue
+            cx += ((x + x2) * cr).sum() / 6.0
+            cy += ((y + y2) * cr).sum() / 6.0
+            a += pa
+        key += [round(cx / a, 0), round(cy / a, 0)] if abs(a) > 1e-9 else [0, 0]
+    return tuple(key)
+
+
+def _canon(rot, flip_h, flip_v):
+    """One of the 8 ways a drawing can lie, as (quarter turns, flipped end for end): a flip
+    upside down is a half turn plus a flip end for end (View._turn_flip)."""
+    rot, flip_h = int(rot or 0) % 4, bool(flip_h)
+    if flip_v:
+        rot, flip_h = (rot + 2) % 4, not flip_h
+    return rot, flip_h
+
+
+ALIGN_TIE = 0.004            # scores this close are a tie: the orientation already set wins
+
+
+def _flat_bottom(view) -> float:
+    """How much of a profile's bottom is one flat edge (0-1 of its length): a Side or End photo
+    is nearly always of the part resting on its base, so an arrangement that stands the profile
+    on a flat edge is the likelier one when the silhouettes cannot tell."""
+    p = view.pts
+    ext = np.ptp(p, axis=0)
+    if ext[0] <= 0 or ext[1] <= 0:
+        return 0.0
+    lo, band = float(p[:, 1].min()), 0.02 * float(ext[1]) + 1e-6
+    q = np.roll(p, -1, axis=0)
+    on = (p[:, 1] <= lo + band) & (q[:, 1] <= lo + band)
+    return float(min(1.0, np.abs(q[on, 0] - p[on, 0]).sum() / ext[0]))
+
+
+def auto_align(views: Dict[str, Dict[str, Any]], **kw) -> Dict[str, Any]:
+    """The rotation and flip of the Side and End views (the Top, which sets the part's hand,
+    stays as it is) that make the views agree best: every way each can lie is built, and the
+    one whose silhouettes fill the most of every outline wins. Lining views up by hand with
+    ⟲ / ⇋ / ⇵ was the step users found hardest. Ties (a symmetric part) keep what is set.
+
+    Often several arrangements build a part that fills every outline — flipping a Side end for
+    end gives another valid part, and nothing in the silhouettes says which is right. Those
+    come back as `arrangements` (distinct shapes only, best first), for the user to step
+    through and compare with the photos.
+
+    Returns {"views": {role: {rot, flip_h, flip_v}}, "score", "before", "coverage", "tried",
+    "changed": [roles], "arrangements": [{views, score}], "ties": n}; raises PartError when no
+    way of lining them up builds a part."""
+    import itertools
+    roles = [r for r in ("side", "end") if r in views]
+    if "top" not in views and len(roles) == 2:
+        roles = ["end"]                      # no Top: the Side sets the frame
+    if not roles:
+        raise PartError("Lining up needs a Side or End view besides the Top.")
+    kw = dict(kw, preview=False, score_only=True, wall_mm=None, cavity=None)
+    cur = {r: _canon(views[r].get("rot"), views[r].get("flip_h"), views[r].get("flip_v")) for r in roles}
+    orients = [(r, f) for f in (False, True) for r in range(4)]
+    results = []
+    for combo in itertools.product(orients, repeat=len(roles)):
+        trial = {k: dict(v) for k, v in views.items()}
+        for role, (rot, fh) in zip(roles, combo):
+            trial[role].update(rot=rot, flip_h=fh, flip_v=False)
+        try:
+            res = build_part(trial, **kw)
+        except PartError:
+            continue
+        cov = res["score"]
+        sc = sum(cov.values()) / max(1, len(cov))
+        changes = sum((a[0] != b[0]) + (a[1] != b[1]) for a, b in zip(combo, [cur[r] for r in roles]))
+        flat = sum(_flat_bottom(View(r, trial[r]["points"], c[0], c[1], False)) for r, c in zip(roles, combo))
+        results.append((sc, -changes, combo, cov, res["shape"], round(flat, 2)))
+    if not results:
+        raise PartError("No way of turning the Side/End views lines them up with the Top — "
+                        "check each view's scale and that the outlines are of the same part.")
+    best = max(r[0] for r in results)
+    tied = [r for r in results if r[0] >= best - ALIGN_TIE]
+    # Among the ties: standing on a flat base first, then what is already set.
+    flat_best = max(r[5] for r in tied)
+    likely = [r for r in tied if r[5] >= flat_best - 0.05]
+    sc, _neg, combo, cov, _shape, _flat = max(likely, key=lambda r: (r[1], r[0]))
+    before = next((r[0] for r in results if all(c == cur[ro] for c, ro in zip(r[2], roles))), None)
+
+    def as_views(cmb):
+        return {r: {"rot": c[0], "flip_h": c[1], "flip_v": False} for r, c in zip(roles, cmb)}
+    # Distinct shapes, best first (fewest changes first among equals); the current one first
+    # of its shape, so stepping through starts from what is set.
+    seen, arr = set(), []
+    for r in sorted(results, key=lambda r: (-(r[0] >= best - ALIGN_TIE), -(r[5] >= flat_best - 0.05), -r[0], -r[1])):
+        if r[4] in seen:
+            continue
+        seen.add(r[4])
+        arr.append({"views": as_views(r[2]), "score": round(r[0], 4),
+                    "likely": bool(r[0] >= best - ALIGN_TIE and r[5] >= flat_best - 0.05)})
+    return {"views": as_views(combo), "score": round(sc, 4),
+            "before": (round(before, 4) if before is not None else None),
+            "coverage": {k: round(v, 4) for k, v in cov.items()}, "tried": len(results),
+            "changed": [r for r, c in zip(roles, combo) if c != cur[r]],
+            "arrangements": arr[:16], "ties": sum(1 for a in arr if a["likely"])}
+
+
 MAX_VIEW_HOLES = 64        # as MAX_PROFILE_HOLES for a single profile: a trace finds a handful
 
 
@@ -839,7 +974,8 @@ def build_part(views: Dict[str, Dict[str, Any]], depth_mm: Optional[float] = Non
                known_mm: Optional[Dict[str, Any]] = None,
                axis_source: Optional[Dict[str, str]] = None,
                ends: Optional[Dict[str, Any]] = None, for_print: bool = True,
-               section: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+               section: Optional[Dict[str, Any]] = None, open_side: str = "below",
+               score_only: bool = False) -> Dict[str, Any]:
     """Build the part. Raises PartError with a user-facing reason when it cannot.
 
     views   : {"top"|"side"|"end": {"points": [[u, v], ...] in mm, "rot": quarter turns,
@@ -866,7 +1002,8 @@ def build_part(views: Dict[str, Dict[str, Any]], depth_mm: Optional[float] = Non
     info: Dict[str, Any] = {"fits": [], "warnings": [], "kind": None, "deskew": []}
     try:
         return _build_part(info, views, depth_mm, cavity, clearance_mm, wall_mm, mirror,
-                           upside_down, preview, known_mm, axis_source, ends, for_print, section)
+                           upside_down, preview, known_mm, axis_source, ends, for_print, section,
+                           open_side, score_only)
     except PartError as e:
         # What was measured goes back with a refusal too, so the dialog can show it.
         if e.info is None:
@@ -875,16 +1012,28 @@ def build_part(views: Dict[str, Dict[str, Any]], depth_mm: Optional[float] = Non
 
 
 def _build_part(info, views, depth_mm, cavity, clearance_mm, wall_mm, mirror, upside_down,
-                preview, known_mm, axis_source, ends, for_print, section=None) -> Dict[str, Any]:
+                preview, known_mm, axis_source, ends, for_print, section=None, open_side="below",
+                score_only=False) -> Dict[str, Any]:
     notes: List[str] = []
+    if open_side not in ("below", "top"):
+        raise PartError("A hollow part is open underneath or on top.")
+    # Open on top (a tray, a basket — a dish rack): the part is built as its mirror image in
+    # height, hollowed open underneath as a cover is, and mirrored back at the end — a mirror
+    # twice is no mirror, so it keeps its hand. The Side and End are flipped for the build.
+    try:
+        open_top = open_side == "top" and wall_mm is not None and float(wall_mm) > 0
+    except (TypeError, ValueError):
+        open_top = False
+    info["open_side"] = "top" if open_top else "below"
 
     vs: Dict[str, View] = {}
     for role in ROLES:
         spec = (views or {}).get(role)
         if not spec:
             continue
+        flip_v = bool(spec.get("flip_v")) != (open_top and role in ("side", "end"))
         vs[role] = View(role, spec.get("points"), int(spec.get("rot") or 0),
-                        bool(spec.get("flip_h")), bool(spec.get("flip_v")),
+                        bool(spec.get("flip_h")), flip_v,
                         scale=spec.get("scale"), rot_deg=spec.get("rot_deg"),
                         keep_tilt=bool(spec.get("keep_tilt")))
         if vs[role].tilt:
@@ -1189,7 +1338,7 @@ def _build_part(info, views, depth_mm, cavity, clearance_mm, wall_mm, mirror, up
                 info["flattened_mm"] = round(moved, 3)
 
     if end_shape is not None:
-        vs["side"] = View("side", _ends_profile(size[0], size[2], *end_shape), auto=False)
+        vs["side"] = View("side", _ends_profile(size[0], size[2], *end_shape), flip_v=open_top, auto=False)
         info["ends"] = {"slope_deg": end_shape[0], "radius_mm": end_shape[1]}
         notes.append("Ends: {} (typed — there is no Side view).".format(", ".join(
             t for t in ("{:.0f}° slope".format(end_shape[0]) if end_shape[0] > 0 else "",
@@ -1201,7 +1350,7 @@ def _build_part(info, views, depth_mm, cavity, clearance_mm, wall_mm, mirror, up
         except PartError:
             raise PartError("That side draft leaves no top face on a part this wide and tall — "
                             "use a smaller draft.")
-        vs["end"] = View("end", prof, auto=False)
+        vs["end"] = View("end", prof, flip_v=open_top, auto=False)
         info["section"] = {"draft_deg": section_shape[0], "radius_mm": section_shape[1]}
         notes.append("Cross-section: {} (typed — there is no End view).".format(", ".join(
             t for t in ("{:.0f}° side draft".format(section_shape[0]) if section_shape[0] > 0 else "",
@@ -1229,18 +1378,20 @@ def _build_part(info, views, depth_mm, cavity, clearance_mm, wall_mm, mirror, up
             raise PartError(sinfo.get("reason") or "Could not build the cover.")
         is_shell = sinfo.get("kind") == "shell"
         # build_shell delivers a cover plate-down and its fallback solid as traced; that turn
-        # is its own inverse, so this is the part as it sits on the vehicle.
-        traced = _print_orientation(tris, Z) if is_shell else tris
-        turned = (is_shell and bool(for_print)) != bool(upside_down)
+        # is its own inverse, so this is the part as it sits on the vehicle. Open on top, the
+        # plate-down cover IS the part as it sits (a prism: base down, open side up).
+        o_top = open_top and is_shell
+        traced = _print_orientation(tris, Z) if (is_shell and not o_top) else tris
+        turned = bool(upside_down) if o_top else ((is_shell and bool(for_print)) != bool(upside_down))
         tris = _print_orientation(traced, Z) if turned else traced
-        orient = _orientation(is_shell, turned, for_print)
+        orient = _orientation(is_shell, turned, for_print, open_top=o_top)
         if is_shell:
-            notes.insert(0, "{}; downloads {}.".format(_shell_note(shell_wall), orient))
+            notes.insert(0, "{}; downloads {}.".format(_shell_note(shell_wall, o_top), orient))
         elif sinfo.get("note"):
             notes.insert(0, sinfo["note"])
         info.update(kind="shell" if is_shell else "solid", wall_mm=shell_wall,
-                    plate_down=is_shell and turned, orientation=orient)
-        if is_shell and for_print and not turned:
+                    plate_down=is_shell and turned and not o_top, orientation=orient)
+        if is_shell and for_print and not turned and not o_top:
             info["warnings"].append("This cover downloads open side down, so its deck spans the "
                                     "opening and needs supports. Turn it back over to print it "
                                     "plate-down.")
@@ -1266,6 +1417,8 @@ def _build_part(info, views, depth_mm, cavity, clearance_mm, wall_mm, mirror, up
     if solid.is_empty() or solid.volume() <= 0:
         raise PartError("The views do not overlap — one may be flipped. Use the rotate/flip "
                         "buttons until the preview outlines line up.")
+    if score_only:
+        return {"score": _coverage(solid, vs), "shape": _shape_key(solid), "info": info}
     info["kind"] = "solid"
     cav_poly = None
 
@@ -1360,6 +1513,8 @@ def _build_part(info, views, depth_mm, cavity, clearance_mm, wall_mm, mirror, up
                     f"reliably. Reduce the clearance or check the cavity's size.")
 
     solid = _cut_view_holes(solid, vs, size, info, notes)
+    if open_top:
+        solid = solid.mirror([0.0, 0.0, 1.0]).translate([0.0, 0.0, Z])     # back the right way up
 
     # The size is the part's, not the box's: a blob the other views cut away is not in it.
     bb = solid.bounding_box()
@@ -1392,7 +1547,8 @@ def _build_part(info, views, depth_mm, cavity, clearance_mm, wall_mm, mirror, up
     # A cover prints plate-down, open side up, with no support — for the printer only: a STEP
     # or OBJ opened in CAD to add lettering came in upside down. The user's flag turns it over
     # from there, and is reported as given, apart from the automatic turn.
-    turned = (is_shell and bool(for_print)) != bool(upside_down)
+    o_top = open_top and is_shell
+    turned = bool(upside_down) if o_top else ((is_shell and bool(for_print)) != bool(upside_down))
     if turned:
         # A rotation, never a flip: turning a part over must not change its hand. Whatever is
         # highest — the deck — lands at z = 0: a noisy bottom edge leaves the part's lowest point
@@ -1401,7 +1557,7 @@ def _build_part(info, views, depth_mm, cavity, clearance_mm, wall_mm, mirror, up
     if mirror:
         solid = solid.mirror([1.0, 0.0, 0.0]).translate([X, 0.0, 0.0])
     info["mirrored"] = bool(mirror)
-    info["plate_down"] = bool(is_shell and turned)
+    info["plate_down"] = bool(is_shell and turned and not o_top)
     # The bed check comes before the orientation is put into words, so the two cannot disagree.
     flat_ok = True
     if info["plate_down"]:
@@ -1424,10 +1580,10 @@ def _build_part(info, views, depth_mm, cavity, clearance_mm, wall_mm, mirror, up
                 "at an angle (its top edge is then the far side of the deck). Retake it square-on, "
                 "or remove that view (✕) and type the height instead — with the long edge radius "
                 "and end slope for the rounded edges.".format(100.0 * on_bed / deck, nm, nm))
-    info["orientation"] = _orientation(is_shell, turned, for_print, flat_ok)
+    info["orientation"] = _orientation(is_shell, turned, for_print, flat_ok, open_top=o_top)
     if is_shell:
-        notes.insert(0, "{}; downloads {}.".format(_shell_note(shell_wall), info["orientation"]))
-        if for_print and not turned:
+        notes.insert(0, "{}; downloads {}.".format(_shell_note(shell_wall, o_top), info["orientation"]))
+        if for_print and not turned and not o_top:
             info["warnings"].append("This cover downloads open side down, so its deck spans the "
                                     "opening and needs supports. Turn it back over to print it "
                                     "plate-down.")
@@ -1443,8 +1599,13 @@ def _build_part(info, views, depth_mm, cavity, clearance_mm, wall_mm, mirror, up
 
     out: Dict[str, Any] = {"info": info}
     if preview:
+        def _shown(role, v):
+            q = np.array(v.pts, float)
+            if open_top and role in ("side", "end"):
+                q[:, 1] = Z - q[:, 1]                    # built upside down; shown as it sits
+            return np.round(q, 3).tolist()
         out["preview"] = {
-            "views": {role: {"outline": np.round(v.pts, 3).tolist(),
+            "views": {role: {"outline": _shown(role, v),
                              "result": _silhouette(shape, role)} for role, v in vs.items()},
             "cavity": {"view": cavity.get("view"), "outline": cav_poly} if cav_poly else None,
             "size_mm": info["size_mm"],
