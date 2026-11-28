@@ -6,7 +6,7 @@ measure true comes as a wallet card. Checked here:
   - the ± follows its model: tap error and the scale's own error; a homography's grows with
     how far past the reference the length reaches, a line scale's does not but is flagged
     square-on only; bad input is refused;
-  - the card on file is what tools/make_wallet_card.py makes, its marker exactly 30 mm, and
+  - the card on file is what tools/make_wallet_card.py makes, its marker exactly 40 mm (the app's default: no setting to change), and
     the app's detector finds it on a photo, flat and tilted 30 degrees;
   - /markers/ serves the card and nothing else.
 
@@ -76,8 +76,8 @@ def main():
     check("the wallet card on file is what tools/make_wallet_card.py makes", on_file == w.svg(),
           "regenerate with: python tools/make_wallet_card.py" if on_file != w.svg() else "")
     sq = re.findall(r'<rect x="[\d.]+" y="[\d.]+" width="([\d.]+)" height="([\d.]+)" fill="#000"/>', on_file)
-    check("its markers are exactly 30 mm on an 85.6 x 54 mm card",
-          len(sq) == 2 and all(float(a) == 30.0 and float(b) == 30.0 for a, b in sq)
+    check("its markers are exactly 40 mm — the size the app assumes — on an 85.6 x 54 mm card",
+          len(sq) == 2 and all(float(a) == 40.0 and float(b) == 40.0 for a, b in sq)
           and on_file.count(f'width="{w.CW}" height="{w.CH}"') == 4, f"squares {sq}")
 
     import calibration_core as cc
@@ -101,7 +101,7 @@ def main():
         import contextlib
         import io
         with contextlib.redirect_stdout(io.StringIO()):
-            cal, _ = cc.calibrate_image(cv2.GaussianBlur(img, (0, 0), 0.8), edge_mm=30.0)
+            cal, _ = cc.calibrate_image(cv2.GaussianBlur(img, (0, 0), 0.8))   # the default size
         found.append((len(cal.get("markers") or []), cal.get("calibration_usable")))
     check("the app's detector finds the card's marker on a photo, flat and tilted 30 degrees",
           all(n == 1 and u is not False for n, u in found), str(found))

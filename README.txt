@@ -21,7 +21,8 @@ to the full tool with the measurements kept.
     Settings → "Show ± …" turns it off; it is on the labels, the copy and the submission.
   * WALLET MARKER CARD: "🖨 Print the wallet marker card" on the start screen (or
     markers/camscan-wallet-card.svg; regenerate with python tools/make_wallet_card.py).
-    Print at 100 %, check the bar measures 30 mm, cut round a pair, fold, glue or laminate.
+    Print at 100 %, check the bar on the back measures 40 mm, cut round a pair, fold, glue or
+    laminate. Its marker is the app's standard 40 mm, so it needs no setting changed.
     The back says how to shoot.
 
 --------------------------------------------------------------------------------
@@ -33,6 +34,9 @@ QUICK START: PHOTOS TO 3D PART
    the message and drag a box round the part: it traces as soon as you let go.
 4) ✨ Tidy: Straighten or Refine the sides; Square up if the photo was taken at an angle.
 5) 🧩 Use in 3D part → Top, Side or End. Repeat 1-5 for each photo.
+   Several photos at once: tap the upload box and pick them all in your phone's gallery
+   (or drop them on it on a computer). The first opens; the others are stored in the part,
+   scaled if the marker card is in them — open each from Sides or the photo list.
 6) 🧩 Build 3D part: type the height (if no Side/End view) and wall; download STL or STEP.
 
   * HOLLOW COVERS whose outline is the BOTTOM edge (a step-pad cover seen from above shows

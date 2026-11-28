@@ -56,6 +56,7 @@ All take and return JSON unless noted; bad input is a 4xx with a reason, never a
 | `POST /api/export/dxf` | DXF of the measurements (needs ezdxf). |
 | `POST /api/submit` | Save (and e-mail) a multi-view submission. |
 | `GET /uploads/<name>` | The uploaded photos and their `.calibration.json`. |
+| `POST /api/calibrate` | Calibrate a photo without opening it (the extras of a multi-photo pick); nothing is saved. |
 | `GET /markers/<name>` | The printable markers (`camscan-*.svg` / `.png` only). |
 
 ## JavaScript modules (`assets/`)
@@ -67,6 +68,7 @@ All take and return JSON unless noted; bad input is a 4xx with a reason, never a
 | `calib.part3d.js` | 🧩 view assignment, the Build 3D part dialog, its 3D canvas and the request it sends. |
 | `calib.job.js` | The job: photos + 3D views in IndexedDB (localStorage fallback), autosave, side switcher, Save/Load job, submission. |
 | `calib.simple.js` | Simple mode's guided card. |
+| `calib.batch.js` | Several photos at once: the first of a multi-photo pick (or drop) opens, the rest are calibrated via `/api/calibrate` and stored in the job (`window.CalibBatch`). |
 | `calib.quick.js` | Quick measure: one screen of lengths and hole diameters with their ± (`window.CalibQuick`). |
 | `calib.export.js` | PNG, JSON, CSV, DXF request, SVG. |
 | `calib.viewport.js`, `calib.gestures.js` | Image↔canvas mapping and zoom; pointer/pinch gestures. |

@@ -225,8 +225,11 @@ app = Dash(
 
 app.title = "CamScan — Calibration Exporter"
 
-# --- Force the uploader's <input type=file> to open the camera when possible ---
-# Works on Android Chrome and most modern mobile browsers. iOS honors it on Safari if 'accept' is set.
+# --- The uploader's <input type=file>: images, several at once ---
+# It used to carry capture="environment", which sends a phone straight to the camera — no
+# gallery, so no picking photos already taken, and never more than one. Without it the
+# phone's picker offers the camera AND the gallery, where several photos can be picked (a
+# phone has no dragging files onto a page). The extra photos are stored by calib.batch.js.
 app.index_string = """
 <!DOCTYPE html>
 <html>
@@ -287,7 +290,8 @@ app.index_string = """
             var input = host.querySelector('input[type="file"]');
             if (!input) return;
             input.setAttribute('accept', 'image/*');
-            input.setAttribute('capture', 'environment'); // prefer back camera
+            if (input.hasAttribute('capture')) input.removeAttribute('capture');
+            if (!input.multiple) input.multiple = true;    // the extras: calib.batch.js
           }
           if (document.readyState !== 'loading') patchCapture();
           else document.addEventListener('DOMContentLoaded', patchCapture);
@@ -367,7 +371,7 @@ app.layout = html.Div([
             ),
             dcc.Upload(
                 id="uploader",
-                children=html.Div(["Tap ", html.B("to take a photo"), " or drop an image"]),
+                children=html.Div(["Tap ", html.B("to take or choose photos"), " — pick several at once — or drop images here"]),
                 multiple=False,
                 style={
                     "width": "100%", "minHeight": "120px", "display": "flex",
@@ -593,6 +597,56 @@ def on_upload(contents, filename):
 @server.route("/uploads/<path:fname>")
 def downloads(fname):
     return send_from_directory(UPLOAD_DIR, fname, as_attachment=False)
+
+
+@server.route("/api/calibrate", methods=["POST"])
+def api_calibrate():
+    """Calibrate a photo without opening it: the extra photos of a multi-photo pick.
+
+    A phone's photo picker returns several photos at once (there is no dragging files onto
+    a page on a phone), but the page opens one photo at a time. The first opens as usual;
+    each of the others is sent here and stored in the job, ready to open from Sides.
+
+    Body: { image: dataURL (the file as picked, EXIF and all), filename }. Returns
+    { ok, calib, width, height } — the same calibration an upload gets, in the photo's own
+    pixels — or { ok: false, error } in words. Nothing is written to disk.
+    """
+    from flask import jsonify
+
+    data = _json_body()
+    durl, fname = data.get("image"), data.get("filename") or "photo.jpg"
+    if not isinstance(durl, str) or "," not in durl:
+        return jsonify(ok=False, error="No image was sent."), 400
+    if not isinstance(fname, str) or not _is_allowed_filename(fname):
+        return jsonify(ok=False, error="Unsupported file type."), 400
+    try:
+        img, raw_bytes = _decode_b64_image(durl)
+    except ImageTooLarge:
+        return jsonify(ok=False, error=f"Image is too large (over {MAX_IMAGE_PIXELS:,} pixels)."), 400
+    except Exception:
+        img = None
+    if img is None:
+        return jsonify(ok=False, error="Not a valid image."), 400
+    focal_px = None
+    try:
+        from camera_geometry import focal_px_from_jpeg_bytes
+        focal_px = focal_px_from_jpeg_bytes(raw_bytes, img.shape[1], img.shape[0])
+    except Exception:
+        focal_px = None
+    try:
+        import contextlib
+        import io
+        with contextlib.redirect_stdout(io.StringIO()):      # the detector's step-by-step log
+            cal, _overlay = calibrate_image(img, edge_mm=_resolve_edge_mm_from_env(), focal_px=focal_px)
+    except Exception as e:
+        print(f"[calibrate] error: {e}")
+        return jsonify(ok=False, error="Could not process this photo."), 500
+    cal = dict(cal)
+    if cal.get("marker_size_mm") is None:                  # as save_outputs fills it in
+        from calibration_core import EDGE_MM_DEFAULT
+        cal["marker_size_mm"] = float(EDGE_MM_DEFAULT)
+    cal["image"] = None
+    return jsonify(ok=True, calib=cal, width=int(img.shape[1]), height=int(img.shape[0]))
 
 
 MARKERS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "markers")

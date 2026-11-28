@@ -2,13 +2,14 @@
 85.6 x 54 mm) card with the calibration marker on the front and how to shoot on the back.
 
 On a job the marker is what makes a phone photo measure true: it gives the scale and corrects
-the camera's tilt, which a ruler alone cannot. At close range (a knob, a hinge cover) a 30 mm
-marker fills enough of the frame to be read to a fraction of a pixel, and a card fits in a
-wallet. The sheet holds two cards; each is a front and a back side by side — cut round the
+the camera's tilt, which a ruler alone cannot. The marker is the app's standard 40 mm one,
+so it reads true with no setting changed (a first version had 30 mm, which the app took
+for 40 mm: every size a third too big), and the card fits in a wallet. The sheet holds two cards; each is a front and a back side by side — cut round the
 pair, fold on the dashed line, and glue or laminate.
 
 Outputs markers/camscan-wallet-card.svg (exact millimetres — print at 100 %) and a .png
-preview. Usage: python tools/make_wallet_card.py [edge_mm]   (default 30)
+preview. Usage: python tools/make_wallet_card.py [edge_mm]   (default 40, the app's default;
+any other size must be set in the app too)
 """
 import os
 import sys
@@ -16,7 +17,7 @@ import sys
 import cv2
 import numpy as np
 
-EDGE_MM = float(sys.argv[1]) if len(sys.argv) > 1 else 30.0
+EDGE_MM = float(sys.argv[1]) if len(sys.argv) > 1 else 40.0
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "markers")
 
 # The detector's target, as in make_marker.py: a black square with four white pads in a 2x2
@@ -25,7 +26,7 @@ PAD, P0, P1 = 0.26667, 0.16667, 0.66667
 CW, CH = 85.6, 54.0                      # ISO ID-1
 GAP = 0.0                                # front and back share the fold line
 PAGE_W, PAGE_H = 2 * CW + 2 * 8.0, 2 * CH + 3 * 8.0 + 8.0
-MX, MY = 6.0, 10.0                       # the marker square on the front, from its top-left
+MX, MY = 5.0, 9.5                        # the marker square on the front, from its top-left
 
 BACK = [
     ("How to shoot", True),
@@ -38,6 +39,7 @@ BACK = [
     ("    parts: a ruler or sheet along the part.", False),
     ("Read the ± in CamScan; calipers for tight fits.", True),
 ]
+BAR_Y = CH - 5.0                         # the check bar, on the back (no room beside a 40 mm square)
 
 
 def front_svg(x0, y0):
@@ -48,15 +50,12 @@ def front_svg(x0, y0):
     for fx in (P0, P1):
         for fy in (P0, P1):
             out.append(f'<rect x="{x0 + MX + fx * s:.3f}" y="{y0 + MY + fy * s:.3f}" width="{p:.3f}" height="{p:.3f}" fill="#fff"/>')
-    rx, by = x0 + MX + s + 7, y0 + MY + 4
-    out += [f'<line x1="{rx}" y1="{by}" x2="{rx + s}" y2="{by}" stroke="#000" stroke-width="0.4"/>',
-            f'<line x1="{rx}" y1="{by - 1.4}" x2="{rx}" y2="{by + 1.4}" stroke="#000" stroke-width="0.4"/>',
-            f'<line x1="{rx + s}" y1="{by - 1.4}" x2="{rx + s}" y2="{by + 1.4}" stroke="#000" stroke-width="0.4"/>',
-            f'<text x="{rx}" y="{by + 4.5}" font-family="sans-serif" font-size="2.6" fill="#222">Check: this bar = {s:.0f} mm</text>',
-            f'<text x="{rx}" y="{by + 9}" font-family="sans-serif" font-size="2.6" fill="#222">Square = {s:.0f} mm</text>',
-            f'<text x="{rx}" y="{by + 15}" font-family="sans-serif" font-size="2.3" fill="#444">Lay flat on the face</text>',
-            f'<text x="{rx}" y="{by + 18.5}" font-family="sans-serif" font-size="2.3" fill="#444">you photograph.</text>',
-            f'<text x="{x0 + MX}" y="{y0 + CH - 4}" font-family="sans-serif" font-size="2.3" fill="#444">Printed at 100 %? The bar must measure {s:.0f} mm.</text>']
+    rx, ty = x0 + MX + s + 5, y0 + MY + 4
+    col = ["Square = {:.0f} mm".format(s), "", "Lay it flat on", "the face you", "photograph,", "next to the part.",
+           "", "Check the print:", "the bar on the", "back = {:.0f} mm.".format(s)]
+    for i, line in enumerate(col):
+        if line:
+            out.append(f'<text x="{rx}" y="{ty + i * 3.6:.2f}" font-family="sans-serif" font-size="2.6" fill="#222">{line}</text>')
     return out
 
 
@@ -69,6 +68,11 @@ def back_svg(x0, y0):
         out.append(f'<text x="{x0 + 5}" y="{y:.2f}" font-family="sans-serif" font-size="{size}"{weight}>'
                    f'{text.replace("&", "&amp;")}</text>')
         y += 5.0 if text == BACK[0][0] else 4.6
+    s, bx, by = EDGE_MM, x0 + 5, y0 + BAR_Y
+    out += [f'<line x1="{bx}" y1="{by}" x2="{bx + s}" y2="{by}" stroke="#000" stroke-width="0.4"/>',
+            f'<line x1="{bx}" y1="{by - 1.4}" x2="{bx}" y2="{by + 1.4}" stroke="#000" stroke-width="0.4"/>',
+            f'<line x1="{bx + s}" y1="{by - 1.4}" x2="{bx + s}" y2="{by + 1.4}" stroke="#000" stroke-width="0.4"/>',
+            f'<text x="{bx + s + 3}" y="{by + 1}" font-family="sans-serif" font-size="2.6" fill="#222">this bar = {s:.0f} mm</text>']
     return out
 
 
@@ -111,14 +115,17 @@ def png(dpi=300):
         for fx in (P0, P1):
             for fy in (P0, P1):
                 rect(x0 + MX + fx * s, y0 + MY + fy * s, p, p, (255, 255, 255))
-        rx, by = x0 + MX + s + 7, y0 + MY + 4
-        cv2.line(img, (int(rx * k), int(by * k)), (int((rx + s) * k), int(by * k)), (0, 0, 0), 2)
-        text(rx, by + 4.5, f"Check: this bar = {s:.0f} mm")
-        text(rx, by + 9, f"Square = {s:.0f} mm")
+        rx = x0 + MX + s + 5
+        text(rx, y0 + MY + 4, f"Square = {s:.0f} mm")
+        text(rx, y0 + MY + 11.2, "Lay it flat on the")
+        text(rx, y0 + MY + 14.8, "face you photograph.")
         y = y0 + 8.0
         for t, bold in BACK:
             text(x0 + CW + 5, y, t.replace("±", "+/-"), 3.2 if t == BACK[0][0] else 2.6, bold)
             y += 5.0 if t == BACK[0][0] else 4.6
+        bx, byb = x0 + CW + 5, y0 + BAR_Y
+        cv2.line(img, (int(bx * k), int(byb * k)), (int((bx + s) * k), int(byb * k)), (0, 0, 0), 2)
+        text(bx + s + 3, byb + 1, f"this bar = {s:.0f} mm")
     return img
 
 

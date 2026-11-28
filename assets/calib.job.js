@@ -1298,6 +1298,17 @@
     clearPartView: clearPartView,
     savePart: function(){ saveSoon(); },
     addView: addView,
+    // Photos stored without being opened (the extra photos of a multi-photo pick, see
+    // calib.batch.js): each a full view record with its restore snapshot. Each is named
+    // "View n" unless it has a label; false when the store refused them.
+    addRecords: function(recs){
+      (recs || []).forEach(function(r){
+        if(!r || !r.restore || !r.restore.raw) return;
+        if(!r.label) r.label = 'View '+(job.views.length+1);
+        job.views.push(r);
+      });
+      var ok=save(); changed(); return ok;
+    },
     // Store (or refresh) the photo on screen when anything was done to it; see captureCurrent.
     captureCurrent: captureCurrent,
     // Remove a stored photo; asks first when the part uses its outline. False if cancelled.
