@@ -74,7 +74,8 @@ All take and return JSON unless noted; bad input is a 4xx with a reason, never a
 | `calib.guided.js` | Guided build: one card walks the job's photos as Top/Side/End — scale check, Trace in hand, "Use as …" — then Build with ✨ Line up (`window.CalibGuided`). |
 | `calib.log.js` | The page's diagnostics log (user actions, errors), posted to `/api/log`; Settings → Download diagnostics (`window.CalibLog`). |
 | `calib.batch.js` | Several photos at once: the first of a multi-photo pick (or drop) opens, the rest are calibrated via `/api/calibrate` and stored in the job (`window.CalibBatch`). |
-| `calib.capture.js` | 📷 Camera + level: getUserMedia + DeviceOrientation, a live bullseye/horizon level, the gravity written into each JPEG as a `camscan:` comment; photos handed over like a multi-photo pick (`window.CalibCapture`). Needs https. |
+| `calib.capture.js` | 📷 Camera + level: getUserMedia + DeviceOrientation, a live bullseye/horizon level, the gravity written into each JPEG as a `camscan:` comment; photos handed over like a multi-photo pick; ⏱ Auto shutter, torch, wake lock, a full-resolution still (ImageCapture, turned to match the video frame by correlation) where offered (`window.CalibCapture`). Needs https. |
+| `calib.check.js` | ✓ Real size (a length, a hole, or the built part against calipers → `truth` / `truth_part` log events with the scale's provenance) and 📱 Phone check (https, sensor, camera, a two-way flat level test whose sensor offset is kept in `camscan.levelZero`) (`window.CalibCheck`). |
 | `calib.quick.js` | Quick measure: one screen of lengths and hole diameters with their ± (`window.CalibQuick`). |
 | `calib.export.js` | PNG, JSON, CSV, DXF request, SVG. |
 | `calib.viewport.js`, `calib.gestures.js` | Image↔canvas mapping and zoom; pointer/pinch gestures. |

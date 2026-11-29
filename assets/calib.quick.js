@@ -39,6 +39,7 @@
     '#cal-quick .q-val{flex:1;font-variant-numeric:tabular-nums;font-size:14px;}' +
     '#cal-quick .q-val small{color:#9fb2bb;font-size:12px;}' +
     '#cal-quick .q-row button{min-height:34px;min-width:34px;padding:2px 6px;}' +
+    '#cal-quick .q-truth{color:#9fe6c2;}' +
     '#cal-quick .q-empty{padding:10px 6px;color:#9fb2bb;font-size:12.5px;}' +
     '#cal-quick .q-acts{display:flex;flex-wrap:wrap;gap:6px;padding:8px;border-top:1px solid #1e2a31;}' +
     '#cal-quick .q-note{padding:0 12px 8px;font-size:11.5px;color:#c9b98f;}' +
@@ -140,6 +141,7 @@
     if(!o || id == null) return;
     var a = o.ann.items.find(function(x){ return String(x.id) === id; });
     if(!a) return;
+    if(q === 'truth'){ if(window.CalibCheck) window.CalibCheck.realSize(a.id); sig = null; render(); return; }
     if(q === 'copy1'){ var r = rows(o).find(function(x){ return x.a === a; }); if(r) copyText(r.value); return; }
     if(q === 'del'){
       if(o._pushHistory) o._pushHistory();
@@ -150,6 +152,7 @@
     }
   }
 
+  function truth(o, a){ return window.CalibCheck ? window.CalibCheck.truthText(o, a) : ''; }
   function render(){
     var o = overlay();
     if(!panel || !o) return;
@@ -157,7 +160,7 @@
     var basis = cal && o.scaleBasis ? o.scaleBasis() : null;
     var rs = rows(o);
     var s = JSON.stringify([cal, basis && basis.text, o.opts && o.opts.units, o.showPm && o.showPm(),
-                            rs.map(function(r){ return [r.tag, r.value, r.note]; })]);
+                            rs.map(function(r){ return [r.tag, r.value, r.note, r.a.truth_mm || 0]; })]);
     if(s === sig) return;
     sig = s;
     var bEl = panel.querySelector('#cal-quick-basis');
@@ -175,7 +178,9 @@
     }else{
       list.innerHTML = rs.map(function(r){
         return '<div class="q-row" data-qrow="' + esc(r.tag) + '"><span class="q-tag">' + esc(r.tag) + '</span>' +
-          '<span class="q-val">' + (r.kind ? esc(r.kind) + ' ' : '') + esc(r.value) + (r.note ? '<br><small>' + esc(r.note) + '</small>' : '') + '</span>' +
+          '<span class="q-val">' + (r.kind ? esc(r.kind) + ' ' : '') + esc(r.value) + (r.note ? '<br><small>' + esc(r.note) + '</small>' : '') +
+          (truth(o, r.a) ? '<br><small class="q-truth">' + esc(truth(o, r.a)) + '</small>' : '') + '</span>' +
+          (cal && window.CalibCheck ? '<button type="button" data-q="truth" data-id="' + esc(r.a.id) + '" aria-label="Check ' + esc(r.tag) + ' against the real size" title="Check against the real size">✓</button>' : '') +
           '<button type="button" data-q="copy1" data-id="' + esc(r.a.id) + '" aria-label="Copy ' + esc(r.tag) + '">⧉</button>' +
           '<button type="button" data-q="del" data-id="' + esc(r.a.id) + '" aria-label="Delete ' + esc(r.tag) + '">✕</button></div>';
       }).join('');

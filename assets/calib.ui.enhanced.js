@@ -753,7 +753,12 @@ window.CalibUI = (function(){
       const diagPh = document.createElement('input'); diagPh.type = 'checkbox'; diagPh.id = 'cal-set-diag-photos';
       const diagPhL = document.createElement('label'); diagPhL.appendChild(diagPh); diagPhL.appendChild(document.createTextNode(' include the photos (bigger file — lets the run be repeated exactly)'));
       diagBtn.onclick = () => { if (window.CalibLog) window.CalibLog.download({ photos: diagPh.checked }); };
-      diagRow.append(diagBtn, diagPhL);
+      // 📱 Phone check (calib.check.js): camera, level test, what the photo carries.
+      const pcBtn = document.createElement('button'); pcBtn.type = 'button'; pcBtn.id = 'cal-set-phonecheck';
+      pcBtn.textContent = '📱 Phone check';
+      pcBtn.style.cssText = diagBtn.style.cssText;
+      pcBtn.onclick = () => { if (window.CalibCheck) window.CalibCheck.phone(); };
+      diagRow.append(diagBtn, pcBtn, diagPhL);
       dispBody.appendChild(diagRow);
 
       // A fresh trace is tidied straight away (Refine); off, it is left as traced.
@@ -1173,6 +1178,13 @@ window.CalibUI = (function(){
     // the whole part. "Depth" read as "length of a running board" to someone who had traced
     // the TOP, and invited ~700 mm where the cover is ~30 mm tall; Extrude and a question that
     // works for any view say what it does. Only shown with a closed outline selected.
+    // A length or a hole selected, with a scale: check it against the real one (calib.check.js).
+    const ctxTruth = document.createElement('button'); ctxTruth.type = 'button'; ctxTruth.className = 'cal-ctx-finish';
+    ctxTruth.id = 'cal-ctx-truth';
+    ctxTruth.innerHTML = '✓ Real size';
+    ctxTruth.setAttribute('aria-label', 'Check this against the real size: type what calipers or a tape say');
+    ctxTruth.title = 'Type what calipers or a tape say — the difference goes in the diagnostics log';
+    ctxTruth.onclick = () => { if (window.CalibCheck) window.CalibCheck.realSize(); };
     const ctxDepth = document.createElement('button'); ctxDepth.type = 'button'; ctxDepth.className = 'cal-ctx-finish';
     ctxDepth.id = 'cal-ctx-extrude';
     ctxDepth.innerHTML = '⇥ Extrude'; ctxDepth.setAttribute('aria-label', 'Extrude: push this outline straight through by a thickness');
@@ -1381,7 +1393,7 @@ window.CalibUI = (function(){
     document.addEventListener('click', onDocClickCloseMore);   // removed in _uiCleanup
     moreMenu.addEventListener('keydown', (e) => { if (e.key === 'Escape') { closeMore(); ctxMore.focus(); } });
     const narrowMq = window.matchMedia ? window.matchMedia('(max-width: 600px)') : null;
-    ctx.append(ctxDelete, ctxAuto, ctxBox, ctxHand, ctxNotPart, ctxTidy, ctxDepth, ctx3d, ctxMore, ctxFinish);
+    ctx.append(ctxDelete, ctxAuto, ctxBox, ctxHand, ctxNotPart, ctxTruth, ctxTidy, ctxDepth, ctx3d, ctxMore, ctxFinish);
     rootEl.appendChild(ctx);
 
     // ---- Focus-mode "Show tools" FAB ----
@@ -1473,6 +1485,9 @@ window.CalibUI = (function(){
         const n = overlay.backgroundTapCount();
         ctxNotPart.innerHTML = n ? `✖ Not the part (${n})` : '✖ Not the part';
       }
+      const selA = overlay.ann && overlay.ann.items.find(x => x.id === overlay.ann.selectedId);
+      ctxTruth.classList.toggle('show', !!(selA && (selA.type === 'segment' || selA.type === 'circle') &&
+                                           overlay.isCalibrated && overlay.isCalibrated() && window.CalibCheck));
       const prof = overlay.selectedProfile && overlay.selectedProfile();
       ctxDepth.classList.toggle('show', !!prof);
       ctx3d.classList.toggle('show', !!prof);

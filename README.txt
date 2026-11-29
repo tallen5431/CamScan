@@ -59,11 +59,36 @@ photos in like a multi-photo pick: the first opens, the rest join the part. Its 
 have no lens data (a typical phone lens is assumed, as for a chat-app copy), but they have
 the tilt.
 
+In the camera: "⏱ Auto" takes the photo by itself once the level has held green for
+0.6 s (handy with one hand on the ruler), and again only after the phone has moved off
+level; "🔦" where the phone has a torch; the screen stays on. Where the browser takes a
+full-resolution still (Android Chrome) it is used, turned to match the picture shown;
+otherwise (iPhone) a frame of the video, at up to its resolution (often 1080p-4K).
+
+"📱 Phone check" (start page, and Settings) shows what this phone and browser give
+CamScan: https, the tilt sensor, the camera and its resolution, and what the photo on
+screen carries (lens, tilt, focal length). Then a one-minute level test: flat on the
+table, then turned end for end on the same spot — which measures the sensor's own offset
+apart from the table's slope; the offset is kept and taken off every tilt reading after —
+then upright, then sideways. "Save to diagnostics" puts it all in the log.
+
 It needs a secure (https) page — browsers give the camera and the motion sensor to
 nothing else. Over Tailscale, on the computer running CamScan:
     tailscale serve --bg 8059
 then open https://<machine>.<tailnet>.ts.net (no port) on the phone. iPhones ask once to
 allow motion. Over plain http the button explains this instead.
+
+--------------------------------------------------------------------------------
+CHECKING AGAINST THE REAL SIZE
+--------------------------------------------------------------------------------
+To find out how far off CamScan really is: select a length or a hole (with a scale set)
+and tap "✓ Real size", then type what calipers or a tape say (in your units, or with mm,
+cm or in after it). It says the difference, in mm and %, and whether that is inside the
+± it gave; the size is kept on the measurement, and Quick measure shows it under the row
+(each row has a ✓). In Build 3D part, "✓ Real size" on the 3D view takes the real part's
+length × width × height (a - skips one). Every check goes into the diagnostics log with
+how the scale was set, whether and how the photo was squared up, the lens and the phone's
+tilt — so a few of them show which way of working reads true on real photos.
 
 --------------------------------------------------------------------------------
 QUICK START: PHOTOS TO 3D PART

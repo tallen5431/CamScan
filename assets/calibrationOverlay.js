@@ -1087,7 +1087,9 @@
           // circle can't be, so flag it as approximate on a tilted shot and point at 3-pt.
           if(cal && cm.corrected) t += ' • ⟂ tilt-corrected';
           else if(cal && this._perspectiveActive()) t += ' • ⌀ approx on tilt — use 3-pt';
-          return {label:'⌀', text:t, copy:cal?unit.fromMM(cm.diameterMM).toFixed(3):String(Math.round(2*a.radius))}; }
+          const dpm=(cal && cm.diameterMM>0) ? this.lengthPm(2*a.radius, cm.diameterMM) : null;
+          return {label:'⌀', text:t, mm:(cal && cm.diameterMM>0 ? cm.diameterMM : null), pm:(dpm ? dpm.pm : null),
+                  copy:cal?unit.fromMM(cm.diameterMM).toFixed(3):String(Math.round(2*a.radius))}; }
         if(a.type==='note'){ return {label:'Note', text:(a.text||''), copy:(a.text||'')}; }
         return null;
       }
@@ -1100,7 +1102,8 @@
       // ---- Submission (multi-view job) capture -------------------------------------
       // Every measurement on this view, as [{label,text}], for the review + email packet.
       getMeasurements(){ return this.ann.items.map(a=>this._readoutFor(a)).filter(Boolean)
-        .map(r=>{ const o={label:r.label, text:r.text}; if(r.mm>0) o.mm=r.mm; if(r.pm>0) o.pm=r.pm; return o; }); }
+        // A diameter's mm stays out: views compare same-labelled dimensions, and two holes are not one.
+        .map(r=>{ const o={label:r.label, text:r.text}; if(r.mm>0 && r.label!=='⌀') o.mm=r.mm; if(r.pm>0 && r.label!=='⌀') o.pm=r.pm; return o; }); }
       // --- Is the scale reference big enough for what is being measured? ----------------
       // A homography is only trustworthy near the points that fixed it. Extrapolate far
       // outside the reference and the error explodes: measured on synthetic renders at 30 deg

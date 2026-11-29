@@ -16,6 +16,10 @@
  * nothing else. Over plain http (a Tailscale address, say) the button explains how to serve
  * CamScan over https instead. iPhones ask once for permission to use motion.
  *
+ * Also: ⏱ Auto takes the photo once the level holds; 🔦 where the phone has a torch; the screen
+ * stays on; a full-resolution still where the browser takes one (Android Chrome), else a
+ * frame of the video.
+ *
  * window.CalibCapture = { open, close, isOpen, gravityFrom }
  */
 (function(){
@@ -77,6 +81,8 @@
     '#cal-cam .cc-thumbs{display:flex;gap:4px;}' +
     '#cal-cam .cc-thumbs img{width:40px;height:40px;object-fit:cover;border-radius:6px;border:1px solid #29414c;}' +
     '#cal-cam .cc-msg{padding:16px;max-width:560px;margin:auto;}' +
+    '#cal-cam .cc-tools{position:absolute;right:10px;top:calc(40px + env(safe-area-inset-top, 0px));display:flex;flex-direction:column;gap:8px;}' +
+    '#cal-cam .cc-tool{background:rgba(11,16,19,.75);font-size:13px;}' +
     '#cal-cam .cc-msg code{background:#151c21;padding:2px 6px;border-radius:5px;}';
 
   function ensureCss(){
@@ -112,7 +118,9 @@
         perm = DeviceOrientationEvent.requestPermission().catch(function(){ return 'denied'; });
     }catch(e){}
     ensureCss();
-    st = { stream: null, root: null, g: null, seen: false, shots: [], role: null, raf: 0, motion: 'pending' };
+    var auto = false; try{ auto = localStorage.getItem('camscan.autoShutter') === '1'; }catch(e){}
+    st = { stream: null, root: null, g: null, seen: false, shots: [], role: null, raf: 0, motion: 'pending',
+           auto: auto, armed: true, okSince: null, shooting: false, torch: false, wake: null, ic: null };
     build();
     perm.then(function(p){ if(st) st.motion = p; });
     window.addEventListener('deviceorientation', onTilt);
@@ -123,7 +131,14 @@
         st.stream = stream;
         var v = st.root.querySelector('video'); v.srcObject = stream;
         var p = v.play(); if(p && p.catch) p.catch(function(){});
-        log('camera', { step: 'open', track: trackInfo(stream) });
+        var track = stream.getVideoTracks()[0], caps = {};
+        try{ caps = track.getCapabilities ? track.getCapabilities() : {}; }catch(e){}
+        if(caps.torch) st.root.querySelector('[data-c=torch]').hidden = false;
+        // The full-resolution still (Android Chrome); a frame of the video otherwise.
+        try{ if(window.ImageCapture) st.ic = new ImageCapture(track); }catch(e){ st.ic = null; }
+        // Keep the screen on while aiming.
+        try{ if(navigator.wakeLock) navigator.wakeLock.request('screen').then(function(w){ if(st) st.wake = w; else w.release(); }, function(){}); }catch(e){}
+        log('camera', { step: 'open', track: trackInfo(stream), torch: !!caps.torch, stills: !!st.ic, zero: !!(window.CalibCheck && window.CalibCheck.zero()) });
       }, function(err){
         if(!st) return;
         st.root.querySelector('.cc-read').textContent = '';
@@ -141,6 +156,7 @@
     if(!st) return;
     window.removeEventListener('deviceorientation', onTilt);
     if(st.stream) st.stream.getTracks().forEach(function(t){ t.stop(); });
+    if(st.wake){ try{ st.wake.release(); }catch(e){} }
     if(st.raf) cancelAnimationFrame(st.raf);
     if(st.root) st.root.remove();
     st = null;
@@ -149,7 +165,9 @@
 
   function onTilt(e){
     if(!st || e.beta == null || e.gamma == null) return;
-    var g = gravityFrom(e.beta, e.gamma, screenAngle());
+    // Less the sensor's own offset, where 📱 Phone check measured it (flat, both ways round).
+    var z = (window.CalibCheck && window.CalibCheck.zero) ? window.CalibCheck.zero() : null;
+    var g = gravityFrom(e.beta - (z ? z.beta : 0), e.gamma - (z ? z.gamma : 0), screenAngle());
     // Smoothed: a hand shakes, and the photo keeps the steady value.
     st.g = st.g ? st.g.map(function(v, i){ return 0.75 * v + 0.25 * g[i]; }) : g;
     st.seen = true;
@@ -162,7 +180,9 @@
     root.innerHTML =
       '<div class="cc-stage"><video playsinline muted autoplay></video>' +
       '<div class="cc-lvl" hidden><div class="cc-bub"></div></div><div class="cc-hz0" hidden></div><div class="cc-hz" hidden></div>' +
-      '<div class="cc-read">Opening the camera…</div></div>' +
+      '<div class="cc-read">Opening the camera…</div>' +
+      '<div class="cc-tools"><button type="button" class="cc-tool" data-c="auto" title="Take the photo by itself once the level holds steady">⏱ Auto</button>' +
+      '<button type="button" class="cc-tool" data-c="torch" hidden title="Torch">🔦</button></div></div>' +
       '<div class="cc-bar">' +
       '<div class="cc-roles"><span class="cc-lbl">View:</span>' + ['auto', 'top', 'side', 'end'].map(function(r){
         return '<button type="button" data-c="role" data-role="' + r + '">' + ({ auto: 'Auto', top: 'Top', side: 'Side', end: 'End' })[r] + '</button>';
@@ -176,7 +196,9 @@
       var c = b.getAttribute('data-c');
       if(c === 'close'){ if(st.shots.length && !confirm('Discard the ' + st.shots.length + ' photo(s) taken?')) return; log('camera', { step: 'close', shots: st.shots.length }); close(); }
       else if(c === 'role'){ var r = b.getAttribute('data-role'); st.role = r === 'auto' ? null : r; render(); }
-      else if(c === 'shoot') shoot();
+      else if(c === 'shoot') shoot(false);
+      else if(c === 'auto'){ st.auto = !st.auto; st.armed = true; st.okSince = null; try{ localStorage.setItem('camscan.autoShutter', st.auto ? '1' : '0'); }catch(x){} render(); }
+      else if(c === 'torch') torch(!st.torch);
       else if(c === 'done') done();
     });
     document.body.appendChild(root);
@@ -193,6 +215,9 @@
       var on = (b.getAttribute('data-role') === 'auto' && !st.role) || b.getAttribute('data-role') === st.role;
       b.classList.toggle('on', on); b.setAttribute('aria-pressed', on ? 'true' : 'false');
     });
+    var ab = root.querySelector('[data-c=auto]');
+    ab.classList.toggle('on', !!st.auto); ab.setAttribute('aria-pressed', st.auto ? 'true' : 'false');
+    root.querySelector('[data-c=torch]').classList.toggle('on', !!st.torch);
     var done = root.querySelector('[data-c=done]');
     done.disabled = !st.shots.length; done.textContent = st.shots.length ? 'Done (' + st.shots.length + ') ▸' : 'Done';
     if(!st.g){
@@ -224,6 +249,17 @@
       read.textContent = L.down.toFixed(0) + '° off straight down — point straight down for a Top view, or straight across for a Side.';
     }
     root.classList.toggle('ok', ok);
+    // ⏱ Auto: the photo takes itself once the level has held for 0.6 s; it waits for the
+    // phone to move off level before the next one.
+    if(st.auto && st.stream){
+      if(!ok){ st.okSince = null; st.armed = true; }
+      else if(st.armed && !st.shooting){
+        if(!st.okSince) st.okSince = Date.now();
+        if(Date.now() - st.okSince >= 600){ st.armed = false; shoot(true); }
+        else read.textContent += ' — hold still…';
+      }
+      else if(!st.armed) read.textContent += ' · taken — move to the next view';
+    }
   }
 
   // A JPEG comment right after the start marker: "camscan:" + JSON (photo_info.py reads it).
@@ -238,29 +274,83 @@
     return out.buffer;
   }
 
-  function shoot(){
+  function torch(on){
+    var tr = st && st.stream && st.stream.getVideoTracks()[0];
+    if(!tr) return;
+    tr.applyConstraints({ advanced: [{ torch: !!on }] }).then(function(){ if(st){ st.torch = !!on; render(); } }, function(){});
+  }
+
+  // A small grey copy, mean 0 and length 1, of `src` turned by `rot` quarter turns and cut to
+  // the aspect `asp` (w/h) — to tell which way up a still came back, against the video frame.
+  function sig(src, sw, sh, rot, asp){
+    var W = 32, H = Math.max(8, Math.round(32 / asp)), c = document.createElement('canvas'); c.width = W; c.height = H;
+    var x = c.getContext('2d'), rw = rot % 2 ? sh : sw, rh = rot % 2 ? sw : sh;
+    var cw = Math.min(rw, rh * asp), ch = cw / asp, k = W / cw;
+    x.translate(W / 2, H / 2); x.rotate(rot * Math.PI / 2); x.scale(k, k);
+    x.drawImage(src, -sw / 2, -sh / 2, sw, sh);
+    var d = x.getImageData(0, 0, W, H).data, v = [], m = 0, n = 0;
+    for(var i = 0; i < d.length; i += 4){ var g = 0.3 * d[i] + 0.59 * d[i + 1] + 0.11 * d[i + 2]; v.push(g); m += g; }
+    m /= v.length; v = v.map(function(g){ return g - m; });
+    v.forEach(function(g){ n += g * g; }); n = Math.sqrt(n) || 1;
+    return v.map(function(g){ return g / n; });
+  }
+  // The still the browser takes at full resolution, turned to match the picture as shown —
+  // which way up it came back is read off the video frame, since the tilt is in the shown
+  // picture's axes. Anything doubtful falls back to the video frame itself.
+  function grabStill(v){
+    var vc = document.createElement('canvas'); vc.width = v.videoWidth; vc.height = v.videoHeight;
+    vc.getContext('2d').drawImage(v, 0, 0);
+    var fallback = { cnv: vc, path: 'video' };
+    if(!st.ic || !window.createImageBitmap) return Promise.resolve(fallback);
+    var asp = vc.width / vc.height;
+    var timeout = new Promise(function(res){ setTimeout(function(){ res(null); }, 4000); });
+    return Promise.race([st.ic.takePhoto().then(function(b){ return createImageBitmap(b); }), timeout]).then(function(bm){
+      if(!bm || !(Math.max(bm.width, bm.height) > Math.max(vc.width, vc.height))) return fallback;   // no better than the video
+      var ref = sig(vc, vc.width, vc.height, 0, asp), best = -2, second = -2, rot = 0;
+      [0, 1, 2, 3].forEach(function(r){
+        var s2 = sig(bm, bm.width, bm.height, r, asp), c = 0;
+        for(var i = 0; i < ref.length && i < s2.length; i++) c += ref[i] * s2[i];
+        if(c > best){ second = best; best = c; rot = r; } else if(c > second) second = c;
+      });
+      if(best < 0.6 || best - second < 0.05) return Object.assign(fallback, { why: 'orientation unsure ' + best.toFixed(2) });
+      var rw = rot % 2 ? bm.height : bm.width, rh = rot % 2 ? bm.width : bm.height;
+      var k = Math.min(1, 4032 / Math.max(rw, rh));           // a size the upload takes
+      var c = document.createElement('canvas'); c.width = Math.round(rw * k); c.height = Math.round(rh * k);
+      var x = c.getContext('2d'); x.translate(c.width / 2, c.height / 2); x.rotate(rot * Math.PI / 2); x.scale(k, k);
+      x.drawImage(bm, -bm.width / 2, -bm.height / 2);
+      return { cnv: c, path: 'photo', rot: rot, match: Math.round(best * 100) / 100 };
+    }, function(){ return fallback; });
+  }
+
+  function shoot(auto){
     var v = st && st.root.querySelector('video');
-    if(!v || !(v.videoWidth > 0)){ return; }
-    var cnv = document.createElement('canvas'); cnv.width = v.videoWidth; cnv.height = v.videoHeight;
-    cnv.getContext('2d').drawImage(v, 0, 0);
+    if(!v || !(v.videoWidth > 0) || st.shooting){ return; }
     var g = st.g ? st.g.slice() : null, L = g ? levelOf(g) : null, role = st.role, k = st.shots.length + 1;
     var flash = st.root.querySelector('.cc-stage'); flash.style.opacity = '0.4'; setTimeout(function(){ flash.style.opacity = ''; }, 120);
-    cnv.toBlob(function(blob){
-      if(!blob || !st) return;
-      blob.arrayBuffer().then(function(ab){
-        var meta = { v: 1, t: new Date().toISOString(), screen: screenAngle() };
-        if(g) meta.g = g.map(function(x){ return Math.round(x * 10000) / 10000; });
-        if(role) meta.role = role;
-        var name = 'camscan-' + new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19) + '-' + k + '.jpg';
-        var file = new File([withComment(ab, meta)], name, { type: 'image/jpeg' });
-        st.shots.push(file);
-        var th = document.createElement('img'); th.src = URL.createObjectURL(blob); th.alt = 'photo ' + k;
-        var box = st.root.querySelector('.cc-thumbs'); box.appendChild(th);
-        while(box.children.length > 2) box.removeChild(box.firstChild);
-        log('camera', { step: 'shot', k: k, w: cnv.width, h: cnv.height, down: L ? Math.round(L.down * 10) / 10 : null, role: role || (L && L.role) || null });
-        render();
-      });
-    }, 'image/jpeg', 0.92);
+    st.shooting = true;
+    grabStill(v).then(function(got){
+      var cnv = got.cnv;
+      cnv.toBlob(function(blob){
+        if(!st){ return; }
+        st.shooting = false;
+        if(!blob) return;
+        blob.arrayBuffer().then(function(ab){
+          if(!st) return;
+          var meta = { v: 1, t: new Date().toISOString(), screen: screenAngle(), src: got.path };
+          if(g) meta.g = g.map(function(x){ return Math.round(x * 10000) / 10000; });
+          if(role) meta.role = role;
+          var name = 'camscan-' + new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19) + '-' + k + '.jpg';
+          var file = new File([withComment(ab, meta)], name, { type: 'image/jpeg' });
+          st.shots.push(file);
+          var th = document.createElement('img'); th.src = URL.createObjectURL(blob); th.alt = 'photo ' + k;
+          var box = st.root.querySelector('.cc-thumbs'); box.appendChild(th);
+          while(box.children.length > 2) box.removeChild(box.firstChild);
+          log('camera', { step: 'shot', k: k, w: cnv.width, h: cnv.height, src: got.path, rot: got.rot, match: got.match, why: got.why || null,
+                          auto: !!auto, down: L ? Math.round(L.down * 10) / 10 : null, role: role || (L && L.role) || null });
+          render();
+        });
+      }, 'image/jpeg', 0.92);
+    }, function(){ if(st) st.shooting = false; });
   }
 
   // Hand the photos over as a pick: with a photo open they all join the part (calib.batch.js);

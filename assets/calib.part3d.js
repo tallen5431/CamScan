@@ -726,6 +726,14 @@
       lu.onclick = function(){ lineUp(lu); };
       bar3.appendChild(lu);
     }
+    // The built size against the real part's (calib.check.js), into the diagnostics log.
+    if(window.CalibCheck){
+      var ck = document.createElement('button'); ck.type = 'button'; ck.id = 'cal-part-truth'; ck.textContent = '✓ Real size';
+      ck.title = 'Type the real part\'s length, width and height — the difference goes in the diagnostics log';
+      ck.style.cssText = 'min-height:40px;padding:3px 10px;border-radius:7px;background:rgba(21,26,31,.85);color:#cfe6ee;border:1px solid #29414c;font-size:12px;cursor:pointer;';
+      ck.onclick = function(){ window.CalibCheck.part(); };
+      bar3.appendChild(ck);
+    }
     v3.appendChild(bar3);
     // Line up's word on the arrangement shown, while the views are still the ones it lined up.
     if(_lineMsg && _arr && _arr.sig === viewsSig(p)){
@@ -1437,6 +1445,7 @@
 
   window.CalibPart3D = { open: open, pick: pick, assign: assign, body: body, assigned: assigned, move: move,
                          sync: sync, syncSoon: syncSoon,
+                         lastInfo: function(){ return lastInfo; },
                          // ✨ Line up (the dialog open); the guided build calls it at the end.
                          lineUp: function(){ lineUp(document.getElementById('cal-part-lineup')); },
                          // The dialog's pure rules, for tests/unit_p2_build_dialog.py.
