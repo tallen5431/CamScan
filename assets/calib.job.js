@@ -1301,7 +1301,14 @@
     savePart: function(){ saveSoon(); },
     addView: addView,
     // The guided build (calib.guided.js): the photos that can be opened, and opening one.
-    photos: function(){ return reloadableViews().map(function(o){ return { i: o.i, label: o.v.label || ('View ' + (o.i + 1)), roles: entryRoles(o.v) }; }); },
+    // With what the phone wrote into each photo (photo_info.py, kept in its calibration): when
+    // it was taken, which way the phone pointed (a Top or Side hint), its tilt, its warnings.
+    photos: function(){ return reloadableViews().map(function(o){
+      var ph = (o.v.restore && o.v.restore.calib && o.v.restore.calib.photo) || {};
+      return { i: o.i, label: o.v.label || ('View ' + (o.i + 1)), roles: entryRoles(o.v),
+               taken: ph.taken || null, role_hint: ph.role_hint || null, level_deg: ph.level_deg != null ? ph.level_deg : null,
+               warnings: (ph.warnings || []).map(function(w){ return w.code; }) };
+    }); },
     openView: function(i){ openViewForEditing(i); },
     openIndex: function(){ return currentOpenIndex(); },
     // For Download diagnostics (calib.log.js): the job as Save job writes it (photos and all),

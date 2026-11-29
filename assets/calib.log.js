@@ -66,7 +66,10 @@
     add('photo', { w: o.img.naturalWidth, h: o.img.naturalHeight, reopened: !!(el && el.getAttribute('data-job-reopened')),
                    calibrated: !!(o.isCalibrated && o.isCalibrated()), markers: ((o.data && o.data.markers) || []).length,
                    marker_usable: !!(o.data && o.data.calibration_usable !== false && (o.data.markers || []).length),
-                   focal: o.data && o.data.camera ? o.data.camera.focal_source : null });
+                   focal: o.data && o.data.camera ? o.data.camera.focal_source : null,
+                   phone: (function(p){ return p ? { model: p.model || null, lens: p.lens_kind || null, f35: p.focal_35mm || null,
+                                                      tilt: p.gravity_source || null, down_deg: p.level_deg, hint: p.role_hint || null,
+                                                      capture: p.capture || null, warn: (p.warnings || []).map(function(w){ return w.code; }) } : null; })(o.data && o.data.photo) });
     wrap(o, 'setManualScaleFromPixels', function(px, mm){ add('scale', { source: 'line', px: px, mm: mm, mm_per_px: mm / px }); });
     wrap(o, 'setManualRectScale', function(H, mpp, ref){ add('scale', { source: (ref && ref.kind) || 'rect', mm_per_px: mpp, tilt_deg: ref && ref.tilt_deg }); });
     wrap(o, 'clearManualScale', function(){ add('scale', { source: 'cleared' }); });

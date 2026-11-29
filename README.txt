@@ -37,6 +37,35 @@ logs/camscan-events.jsonl (capped at 5 MB; CAMSCAN_LOG=0 turns it off, CAMSCAN_L
 keeps the page from reading it back, CAMSCAN_LOG_DIR moves it).
 
 --------------------------------------------------------------------------------
+PHONE DATA: LENS, TILT AND TIME
+--------------------------------------------------------------------------------
+A phone photo carries more than the picture, and CamScan now reads what helps measure
+(never the location):
+  - Which lens. A 0.5x ultra-wide bends straight edges near the sides of the frame by a
+    few %, and iPhones switch to it on their own for close-ups (macro). The upload message
+    says so: step back to 25-40 cm and use 1x or 2x. A slow shutter (blurred edges) and the
+    front camera are flagged too.
+  - When it was taken: several photos picked at once are walked in that order by the
+    guided build (🪄 Make the part).
+  - The phone's tilt, where the photo has it: an iPhone writes its accelerometer into the
+    photo, and CamScan's own camera writes it in. From it: a Top/Side hint for each photo
+    (the guided build sets its roles from it), and Square up from the phone's tilt — with
+    just your scale line, no ruler edges or parallel sides needed.
+
+"📷 Camera + level" on the start page takes the photos inside CamScan with a live level:
+a bullseye when pointing down (a Top view), a horizon when pointing across (a Side or
+End); it turns green within 2°. Pick Top/Side/End or leave it on Auto. "Done" sends the
+photos in like a multi-photo pick: the first opens, the rest join the part. Its photos
+have no lens data (a typical phone lens is assumed, as for a chat-app copy), but they have
+the tilt.
+
+It needs a secure (https) page — browsers give the camera and the motion sensor to
+nothing else. Over Tailscale, on the computer running CamScan:
+    tailscale serve --bg 8059
+then open https://<machine>.<tailnet>.ts.net (no port) on the phone. iPhones ask once to
+allow motion. Over plain http the button explains this instead.
+
+--------------------------------------------------------------------------------
 QUICK START: PHOTOS TO 3D PART
 --------------------------------------------------------------------------------
 1) Per view (top, side, end): lay a ruler FLAT ON that face; shoot square-on, ~0.5 m back.
@@ -444,6 +473,13 @@ Exact for tilt along the part; within ~1-2% with a few degrees sideways as well.
 the photo's focal length when the original photo carries it. A photo sent through a chat
 app has lost it: the upload message flags that, and Square up's message gives the tip.
 A rectangle of known size on the face (Set scale) is exact in every case.
+From the phone's tilt: a photo taken with 📷 Camera + level (or an iPhone's own camera)
+knows which way down was. Square up uses that when the ruler's edges aren't found —
+before the part's sides, which assume a rectangle — taking the part as lying on a level
+table (a Top view) or the face as standing square to the camera (a Side view), and says
+which. No outline is needed for it. Exact when that holds; a table 1° off level leaves
+about 1° of tilt in, a fraction of a percent. The message offers the part's sides (or
+the ruler) as the other choice, and the guided build shows "⊞ Square up from it".
 
 CALIBRATION SQUARE
 The calibration target is a solid black square (optionally with 4 white inner

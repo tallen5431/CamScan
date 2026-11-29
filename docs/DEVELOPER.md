@@ -31,7 +31,8 @@ photo ─► upload (Dash callback) ─► calibration_core.calibrate_image ─�
 | `camera_geometry.py` | Focal length (EXIF, else assumed, always from the image's long side), working distance, pose, parallax error, homographies for a plane above/below the reference. |
 | `auto_outline.py` | One-tap tracing: coarse-to-fine GrabCut seeded by the tap, Area box and "not the part" taps; holes (round ones snap to circles); runaway, background and shadow-jog checks returned as `hint` / `warnings`. |
 | `outline_cleanup.py` | Straighten (fit sides, snap to the photo's edges), Refine (fit corner radii), Symmetric. |
-| `square_up.py` | Perspective from two edges parallel on the part (the ruler's edges, else the part's long sides). |
+| `square_up.py` | Perspective from two edges parallel on the part (the ruler's edges, else the part's long sides); `square_up_from_gravity` from the phone's tilt (a level face, or an upright one facing the camera). |
+| `photo_info.py` | What the phone wrote besides the picture: lens (ultra-wide, front), shutter, time taken, make/model, and the gravity direction (an iPhone's maker note, or CamScan's camera's JPEG comment) → `level_deg`, a Top/Side `role_hint`, warnings. Never GPS. Stored as `calib.photo`. |
 | `ruler_check.py` | Finds the ruler's edges along the scale line, to sub-pixel, with an error estimate; one-edge recovery; the ruler/taper report. |
 | `part_builder.py` | The multi-view 3D part: orient and deskew views, fit their sizes (rescale / stretch / known sizes / chosen view), intersect prisms (manifold3d), hollow a cover, typed ends and cross-section, cavity, print orientation, warnings. |
 | `solid_export.py` | Single-outline extrusions and covers, mesh checks (`mesh_report`), `manifold_tris` (weld + sliver repair), binary STL. |
@@ -50,7 +51,7 @@ All take and return JSON unless noted; bad input is a 4xx with a reason, never a
 | `POST /api/trace` | Trace the part at a tap (Area box, fg/bg taps, exclude boxes). |
 | `POST /api/outline/straighten` | `mode`: `straighten` or `refine`. |
 | `POST /api/outline/symmetric` | Average an outline with its mirror image. |
-| `POST /api/square_up` | Perspective from the ruler's edges (crop sent as `ruler_image`) or the part's sides. |
+| `POST /api/square_up` | Perspective from the ruler's edges (crop sent as `ruler_image`), the phone's tilt (`gravity`, reference `phone`; no outline needed) or the part's sides. |
 | `POST /api/plane` | Homography for a face above/below the marker plane. |
 | `POST /api/export/part` | Build the multi-view part; `preview: true` for the dialog, else `format`: `stl` / `step` / `obj` (file response); `align: true` for ✨ Line up (`part_builder.auto_align`); `open_side: top` for a tray. |
 | `POST /api/export/stl` | A single extruded outline (or cover) as STL. |
@@ -58,7 +59,7 @@ All take and return JSON unless noted; bad input is a 4xx with a reason, never a
 | `POST /api/submit` | Save (and e-mail) a multi-view submission. |
 | `GET /uploads/<name>` | The uploaded photos and their `.calibration.json`. |
 | `POST /api/log`, `GET /api/log/recent` | The page's events into the diagnostics log; the server's recent events back (off with `CAMSCAN_LOG_READ=0`). |
-| `POST /api/calibrate` | Calibrate a photo without opening it (the extras of a multi-photo pick); nothing is saved. |
+| `POST /api/calibrate` | Calibrate a photo without opening it (the extras of a multi-photo pick); nothing is saved. Like an upload, the result carries `calib.photo` (photo_info.py). |
 | `GET /markers/<name>` | The printable markers (`camscan-*.svg` / `.png` only). |
 
 ## JavaScript modules (`assets/`)
@@ -73,6 +74,7 @@ All take and return JSON unless noted; bad input is a 4xx with a reason, never a
 | `calib.guided.js` | Guided build: one card walks the job's photos as Top/Side/End — scale check, Trace in hand, "Use as …" — then Build with ✨ Line up (`window.CalibGuided`). |
 | `calib.log.js` | The page's diagnostics log (user actions, errors), posted to `/api/log`; Settings → Download diagnostics (`window.CalibLog`). |
 | `calib.batch.js` | Several photos at once: the first of a multi-photo pick (or drop) opens, the rest are calibrated via `/api/calibrate` and stored in the job (`window.CalibBatch`). |
+| `calib.capture.js` | 📷 Camera + level: getUserMedia + DeviceOrientation, a live bullseye/horizon level, the gravity written into each JPEG as a `camscan:` comment; photos handed over like a multi-photo pick (`window.CalibCapture`). Needs https. |
 | `calib.quick.js` | Quick measure: one screen of lengths and hole diameters with their ± (`window.CalibQuick`). |
 | `calib.export.js` | PNG, JSON, CSV, DXF request, SVG. |
 | `calib.viewport.js`, `calib.gestures.js` | Image↔canvas mapping and zoom; pointer/pinch gestures. |

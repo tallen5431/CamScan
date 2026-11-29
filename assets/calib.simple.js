@@ -196,7 +196,10 @@
       // Square up reads the tilt with the lens's focal length; a chat-app copy has none, and
       // the server then assumes a typical phone lens. Said once here, where the scale is.
       var cam=o.data && o.data.camera;
-      if(opts.manualMmPerPx && !opts.manualHomography && !squared && cam && cam.focal_source && cam.focal_source!=='exif')
+      var ph=(o.data && o.data.photo) || {};
+      if(opts.manualMmPerPx && !opts.manualHomography && !squared && Array.isArray(ph.gravity) && ph.level_deg>3 && ph.role_hint)
+        notes.push('Your phone recorded its tilt for this photo ('+Math.round(ph.role_hint==='top' ? ph.level_deg : 90-ph.level_deg)+'°): ✨ Tidy → ⊞ Square up corrects it.');
+      else if(opts.manualMmPerPx && !opts.manualHomography && !squared && cam && cam.focal_source && cam.focal_source!=='exif' && ph.capture!=='camscan')
         notes.push('This copy of the photo has no camera data (chat apps strip it), so Square up will assume a typical phone lens. The phone’s original photo corrects tilt more exactly.');
       var roles=rolesHere(), next;
       // The Top of a hollow cover is traced along its lower outer edge, while the ruler lay on

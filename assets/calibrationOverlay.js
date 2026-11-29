@@ -2329,9 +2329,15 @@
       // part's own long sides are used when no ruler edges are found. The message reports how
       // the other one reads once squared up, which is the check on the result, and offers it
       // instead. Undo puts the plain line scale back.
+      // A photo that carries the phone's tilt (CamScan's camera, an iPhone's own) can also be
+      // squared up from that alone ('phone': photo_info.py / square_up_from_gravity), outline
+      // or not; 'auto' tries it after the ruler and before the part's sides.
       squareUp(reference){
-        const a=this.ann && this.ann.items.find(x=>x.id===this.ann.selectedId);
-        if(!a || a.type!=='polyline' || !a.closed || !Array.isArray(a.pts) || a.pts.length<4){
+        let a=this.ann && this.ann.items.find(x=>x.id===this.ann.selectedId);
+        if(!a || a.type!=='polyline' || !a.closed || !Array.isArray(a.pts) || a.pts.length<4) a=null;
+        const gravity=(this.data && this.data.photo && Array.isArray(this.data.photo.gravity)) ? this.data.photo.gravity : null;
+        if(!a && gravity && (!reference || reference==='auto')) reference='phone';     // nothing else to go on
+        if(!a && !(reference==='phone' && gravity)){
           this._toast('Select the part\'s traced outline first, then Square up (it uses the ruler under your scale line).', {autoMs:3600});
           return Promise.resolve(false);
         }
@@ -2346,7 +2352,7 @@
         const self=this;
         // The photo round the scale line, at full resolution (capped), for the ruler's edges.
         let rulerImage=null, rulerBox=null;
-        if(reference!=='part'){
+        if(reference!=='part' && reference!=='phone'){
           try{
             const L=Math.hypot(line.b[0]-line.a[0], line.b[1]-line.a[1]), m=0.3*L+20;
             const x0=Math.max(0, Math.floor(Math.min(line.a[0], line.b[0])-m)), y0=Math.max(0, Math.floor(Math.min(line.a[1], line.b[1])-m));
@@ -2369,8 +2375,8 @@
         const sent={ line:line, mm:this.opts.manualMmPerPx, H:this.opts.manualHomography };
         const unchanged=()=>self._scaleLine===sent.line && self.opts.manualMmPerPx===sent.mm && self.opts.manualHomography===sent.H;
         return fetch(this._apiUrl('api/square_up'), { method:'POST', headers:{'Content-Type':'application/json'},
-            body:JSON.stringify({ outline:a.pts, ruler:[line.a, line.b], ruler_mm:line.mm, image_w:W, image_h:H, focal_px:focal,
-                                  ruler_image:rulerImage, ruler_box:rulerBox, reference:reference||'auto' }) })
+            body:JSON.stringify({ outline:a ? a.pts : null, ruler:[line.a, line.b], ruler_mm:line.mm, image_w:W, image_h:H, focal_px:focal,
+                                  ruler_image:rulerImage, ruler_box:rulerBox, reference:reference||'auto', gravity:gravity }) })
           .then(r=>r.json())
           .then(function(j){
             // Redraw the scale line down the ruler's middle: what finds its edges. `before`
@@ -2385,7 +2391,7 @@
             if(!j || !j.ok){
               toast.dismiss();
               self._toast((j && j.error) || 'Could not square up this photo.',
-                (j && j.ruler_reason && reference!=='part') ? { autoMs:9000, actions:[redraw(null)] } : { autoMs:5000 });
+                (j && j.ruler_reason && reference!=='part' && reference!=='phone') ? { autoMs:9000, actions:[redraw(null)] } : { autoMs:5000 });
               return false;
             }
             if(!unchanged()){ toast.update('The scale changed while squaring up — press Square up again to use the new one.', 'err'); setTimeout(toast.dismiss, 5000); return false; }
@@ -2408,7 +2414,7 @@
             // offset back with the mm/px it lives in.
             const plane=self._lineScalePlane(), dropped=plane ? plane.h : 0;
             self.setManualRectScale(j.H, dropped ? plane.base : self.opts.manualMmPerPx, { kind:'squared', tilt_deg:j.tilt_deg, reference:j.reference,
-                                     focal_source:j.focal_source, sides:j.sides, ruler_edges:j.ruler_edges }, self._refExtentPx);
+                                     focal_source:j.focal_source, sides:j.sides, ruler_edges:j.ruler_edges, surface:j.surface||null }, self._refExtentPx);
             self._squarePrev=prev;
             toast.dismiss();
             const tilt=r1(j.tilt_deg)+'°';
@@ -2436,13 +2442,24 @@
                     ') — it tapers, or its side walls show at one end. The outline keeps that taper.'
                   : ' The part\'s long sides agree with the ruler: parallel to within '+len(Math.max(d, pm))+'.';
               }
+            } else if(j.reference==='phone'){
+              // From the phone's own tilt: the face is taken as lying level (a Top view) or as
+              // standing square to the camera (a Side view) — which, is said.
+              msg='Squared up from your phone\'s tilt when the photo was taken: '+(j.surface==='upright'
+                ? 'it was pitched '+tilt+' off square to the face (the face taken as standing upright, facing the camera).'
+                : 'it was '+tilt+' off straight down (the part taken as lying on a level table).');
+              const c=j.ruler_check, p=j.part;
+              if(c && c.width_mm) msg+=' Check: the ruler reads '+len(c.width_mm[0])+' and '+len(c.width_mm[1])+' wide at its two ends'+
+                (c.width_change_pct>0.6 ? ' ('+r1(c.width_change_pct)+'% apart — the table may not be level, or the ruler sits on a slope).' : ' — square.');
+              else if(p && p.width_mm) msg+=' The part reads '+len(p.width_mm[0])+' and '+len(p.width_mm[1])+' wide at its two ends.';
+              if(reference!=='phone' && j.ruler_reason && j.other!=='ruler') msg+=' (The ruler\'s edges weren\'t found along your scale line: '+j.ruler_reason+'.)';
             } else {
               msg='Squared up from the part\'s long sides: the camera was tilted '+tilt+' along the part (its sides narrowed '+
                 r1(j.width_change_pct)+'% end to end).';
               const c=j.ruler_check;
               if(c && c.width_mm && !j.partial) msg+=' Check: the ruler now reads '+len(c.width_mm[0])+' and '+len(c.width_mm[1])+' wide at its two ends'+
                 (c.width_change_pct>0.6 ? ' ('+r1(c.width_change_pct)+'% apart — a true rectangle reads the same; the part may not be one).' : ' — square.');
-              else if(reference!=='part' && j.other!=='ruler'){
+              else if(reference!=='part' && j.other!=='ruler' && j.other!=='phone'){
                 // The ruler was wanted and not usable: say why, what that costs, and how to
                 // get it used — the scale line is where its edges are looked for.
                 noRuler=j.ruler_reason || 'no clear edges';
@@ -2455,8 +2472,9 @@
             // A photo with no lens data (chat apps strip it) got a typical phone lens instead.
             if(j.focal_source==='assumed' && j.tilt_deg>1) msg+=' Tip: this file has no camera data, so a typical phone lens was assumed — the phone\'s original photo is more exact.';
             const actions=[];
-            if(j.other) actions.push({ label: j.other==='ruler' ? (j.partial ? 'Use the ruler (one edge)' : 'Use the ruler instead') : 'Use the part\'s sides instead',
-                                       fn:function(){ if(!stillMine()) return; self.ann.selectedId=a.id; self.squareUp(j.other); } });
+            if(j.other) actions.push({ label: j.other==='ruler' ? (j.partial ? 'Use the ruler (one edge)' : 'Use the ruler instead')
+                                            : j.other==='phone' ? 'Use the phone\'s tilt instead' : 'Use the part\'s sides instead',
+                                       fn:function(){ if(!stillMine()) return; if(a) self.ann.selectedId=a.id; self.squareUp(j.other); } });
             if(noRuler || j.partial) actions.push(redraw(function(){ if(!stillMine()) return false; undo(); }));
             const why='Use the ruler: unavailable — '+(noRuler || '');
             if(noRuler) actions.push({ label:'Use the ruler', disabled:true, title:why,

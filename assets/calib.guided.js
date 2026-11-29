@@ -67,8 +67,20 @@
       if(o && o._toast) o._toast('Add your photos first — tap 📷 Add photo and pick several at once.', { autoMs: 5000 });
       return false;
     }
+    // In the order they were taken, when every photo says (a pick comes in any order).
+    if(list.length > 1 && list.every(function(p){ return p.taken; })){
+      list = list.slice().sort(function(a, b){ return a.taken < b.taken ? -1 : a.taken > b.taken ? 1 : a.i - b.i; });
+    }
     var roles = {}, taken = {};
     list.forEach(function(p){ if(p.roles && p.roles.length && ORDER.indexOf(p.roles[0]) >= 0){ roles[p.i] = p.roles[0]; taken[p.roles[0]] = true; } });
+    // Then which way the phone pointed, where the photo says: down is a Top, across a Side
+    // (or, with a Side already, an End).
+    list.forEach(function(p){
+      if(roles[p.i] || !p.role_hint) return;
+      var want = p.role_hint === 'top' ? ['top'] : p.role_hint === 'end' ? ['end', 'side'] : ['side', 'end'];
+      var r = want.find(function(x){ return !taken[x]; });
+      if(r){ roles[p.i] = r; taken[r] = true; }
+    });
     list.forEach(function(p){
       if(roles[p.i]) return;
       var r = ORDER.find(function(x){ return !taken[x]; });
@@ -141,6 +153,7 @@
       if(g === 'close'){ log('guided', { step: 'exit', k: st ? st.k + 1 : 0 }); return stop(); }
       if(g === 'role' && it){ st.roles[it.i] = b.getAttribute('data-role'); sig = null; return render(); }
       if(g === 'scale'){ var s = document.getElementById('cal-tb-scale'); if(s) s.click(); return; }
+      if(g === 'square' && o && o.squareUp){ o.squareUp('phone'); return; }
       if(g === 'trace' && o && o.armAutoOutline){ o.armAutoOutline(); return; }
       if(g === 'back') return go(st.k - 1);
       if(g === 'use') return use();
@@ -157,7 +170,14 @@
     var out = here ? outlineFor(o) : null, holes = 0;
     if(out && o._holesInside) holes = o._holesInside(out, []).length;
     var last = st.k + 1 >= st.list.length;
-    var s = JSON.stringify([st.k, role, !!here, cal, basis && basis.source, out && out.id, out && out.pts.length, holes, last]);
+    // What the phone said about this photo: a lens to avoid, a slow shutter, and its tilt —
+    // which squares the photo up once the scale line is down (Square up → the phone's tilt).
+    var ph = (here && o.data && o.data.photo) || {}, lvl = ph.level_deg;
+    var squared = !!(here && o._manualRef && o._manualRef.kind === 'squared');
+    var canSquare = !!(here && cal && o._scaleLine && Array.isArray(ph.gravity) && !squared &&
+                       ((role === 'top' && lvl > 3) || ((role === 'side' || role === 'end') && lvl < 85)));
+    var notes = (ph.warnings || []).filter(function(w){ return w.code !== 'tilted'; }).map(function(w){ return w.text; });
+    var s = JSON.stringify([st.k, role, !!here, cal, basis && basis.source, out && out.id, out && out.pts.length, holes, last, notes, canSquare, squared, lvl]);
     if(s === sig) return;
     sig = s;
     var useTxt = role === 'skip' ? (last ? 'Skip — Build ▸' : 'Skip this photo ▸')
@@ -173,6 +193,12 @@
       '<div class="g-step">' + (!here ? '<span class="no">Opening the photo…</span>'
         : cal ? '<span class="ok">✓ Scale: ' + esc(basis ? basis.text.split(' — ')[0] : 'set') + '</span>'
         : '<span class="no">✗ No scale yet</span><button type="button" data-g="scale">📐 Set scale</button>') + '</div>' +
+      (here && lvl != null ? '<div class="g-step g-phone"><span style="color:#9fb2bb;">📱 Phone ' +
+        (lvl <= 35 ? lvl.toFixed(0) + '° off straight down' : (90 - lvl).toFixed(0) + '° off level') +
+        (ph.role_hint ? ' — looks like a ' + (ph.role_hint === 'top' ? 'Top' : 'Side or End') + ' view' : '') +
+        (squared ? '; squared up ✓' : '') + '</span>' +
+        (canSquare ? '<button type="button" data-g="square">⊞ Square up from it</button>' : '') + '</div>' : '') +
+      notes.map(function(t){ return '<div class="g-step"><span class="no">📷 ' + esc(t) + '</span></div>'; }).join('') +
       '<div class="g-step">' + (!here || !cal ? '<span style="color:#9fb2bb;">Then trace the part.</span>'
         : out ? '<span class="ok">✓ Outline' + (holes ? ' with ' + holes + ' hole' + (holes === 1 ? '' : 's') : '') +
                 ' — check it (drag dots, ✨ Tidy) then use it.</span><button type="button" data-g="trace">↻ Trace again</button>'

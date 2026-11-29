@@ -50,6 +50,43 @@ def _seg(s, what):
     return a, b
 
 
+def _to_mm(H0, ra, rb, L_mm):
+    """An image -> plane homography (any scale, turn or hand) made to keep the photo's own
+    orientation and handedness and to read the scale line as `L_mm`."""
+    def to_plane(H, p):
+        q = H @ p
+        if abs(q[2]) < 1e-12:
+            raise SquareUpError("A point lies on the horizon of that plane — retake the photo.")
+        return q[:2] / q[2]
+
+    # Keep the photo's own orientation and handedness, so the squared-up part is not turned
+    # or mirrored: map the image's x direction (at the ruler) onto +x of the plane.
+    mid = (ra + rb) / 2.0
+    p0 = to_plane(H0, mid)
+    px_ = to_plane(H0, mid + np.array([10.0, 0.0, 0.0])) - p0
+    py_ = to_plane(H0, mid + np.array([0.0, 10.0, 0.0])) - p0
+    if px_[0] * py_[1] - px_[1] * py_[0] < 0:                 # mirrored: flip the second axis
+        H0 = np.diag([1.0, -1.0, 1.0]) @ H0
+        p0 = to_plane(H0, mid)
+        px_ = to_plane(H0, mid + np.array([10.0, 0.0, 0.0])) - p0
+    th = -math.atan2(px_[1], px_[0])
+    Rz = np.array([[math.cos(th), -math.sin(th), 0.0], [math.sin(th), math.cos(th), 0.0], [0.0, 0.0, 1.0]])
+    H0 = Rz @ H0
+
+    L0 = float(np.hypot(*(to_plane(H0, rb) - to_plane(H0, ra))))
+    if not (L0 > 0):
+        raise SquareUpError("The scale line has no length on the squared-up plane.")
+    s = L_mm / L0
+    H = np.diag([s, s, 1.0]) @ H0
+    # Anchor the plane's origin at the image's top-left, so coordinates stay near where a
+    # uniform scale would put them (only shapes and sizes matter, but text and exports
+    # read better).
+    o = to_plane(H, np.array([0.0, 0.0, 1.0]))
+    H = np.array([[1.0, 0.0, -o[0]], [0.0, 1.0, -o[1]], [0.0, 0.0, 1.0]]) @ H
+    H = H / H[2, 2] if abs(H[2, 2]) > 1e-12 else H
+    return H
+
+
 def square_up(side1: Sequence, side2: Sequence, ruler: Sequence, ruler_mm: float,
               image_w: float, image_h: float, focal_px: Optional[float] = None,
               min_converge_deg: float = _MIN_CONVERGE_DEG) -> Dict[str, Any]:
@@ -116,39 +153,7 @@ def square_up(side1: Sequence, side2: Sequence, ruler: Sequence, ruler_mm: float
                             "Retake it from further above.".format(tilt))
 
     # Image -> plane: the ray through the pixel meets the plane n.X = 1; read it in (d1, d2).
-    H0 = np.vstack([d1, d2, nrm]) @ Ki
-
-    def to_plane(H, p):
-        q = H @ p
-        if abs(q[2]) < 1e-12:
-            raise SquareUpError("A point lies on the horizon of that plane — retake the photo.")
-        return q[:2] / q[2]
-
-    # Keep the photo's own orientation and handedness, so the squared-up part is not turned
-    # or mirrored: map the image's x direction (at the ruler) onto +x of the plane.
-    mid = (ra + rb) / 2.0
-    p0 = to_plane(H0, mid)
-    px_ = to_plane(H0, mid + np.array([10.0, 0.0, 0.0])) - p0
-    py_ = to_plane(H0, mid + np.array([0.0, 10.0, 0.0])) - p0
-    if px_[0] * py_[1] - px_[1] * py_[0] < 0:                 # mirrored: flip the second axis
-        H0 = np.diag([1.0, -1.0, 1.0]) @ H0
-        p0 = to_plane(H0, mid)
-        px_ = to_plane(H0, mid + np.array([10.0, 0.0, 0.0])) - p0
-    th = -math.atan2(px_[1], px_[0])
-    Rz = np.array([[math.cos(th), -math.sin(th), 0.0], [math.sin(th), math.cos(th), 0.0], [0.0, 0.0, 1.0]])
-    H0 = Rz @ H0
-
-    L0 = float(np.hypot(*(to_plane(H0, rb) - to_plane(H0, ra))))
-    if not (L0 > 0):
-        raise SquareUpError("The scale line has no length on the squared-up plane.")
-    s = L_mm / L0
-    H = np.diag([s, s, 1.0]) @ H0
-    # Anchor the plane's origin at the image's top-left, so coordinates stay near where a
-    # uniform scale would put them (only shapes and sizes matter, but text and exports
-    # read better).
-    o = to_plane(H, np.array([0.0, 0.0, 1.0]))
-    H = np.array([[1.0, 0.0, -o[0]], [0.0, 1.0, -o[1]], [0.0, 0.0, 1.0]]) @ H
-    H = H / H[2, 2] if abs(H[2, 2]) > 1e-12 else H
+    H = _to_mm(np.vstack([d1, d2, nrm]) @ Ki, ra, rb, L_mm)
 
     # How much the sides' apparent width changed along the part, for the person to see why.
     def width_at(t):
@@ -160,6 +165,73 @@ def square_up(side1: Sequence, side2: Sequence, ruler: Sequence, ruler_mm: float
     return {"H": H.tolist(), "tilt_deg": round(tilt, 2), "focal_px": round(f, 1),
             "focal_source": f_src, "converge_deg": round(angle, 3),
             "width_change_pct": round(100.0 * (max(w0, w1) / max(min(w0, w1), 1e-9) - 1.0), 2)}
+
+
+def square_up_from_gravity(gravity: Sequence, ruler: Sequence, ruler_mm: float,
+                           image_w: float, image_h: float, focal_px: Optional[float] = None,
+                           surface: str = "auto") -> Dict[str, Any]:
+    """Square up from the phone's own tilt: the direction of gravity in the camera's axes
+    when the photo was taken (photo_info.py: CamScan's camera, or an iPhone's maker note).
+
+    Needs no edges at all, only one assumption about the face being measured:
+      * "level" — it lies flat (a part on a table): its normal IS gravity. Corrects any tilt.
+      * "upright" — it stands square to the camera (a part's side, photographed from the
+        side): its normal is the level direction the camera was facing. Corrects the phone
+        being pitched up or down — the keystone of a side shot — but not a turn about the
+        vertical, which gravity cannot see.
+      * "auto" — level when the phone looked down (within 55 deg of straight down), upright
+        when it looked across.
+    The scale line, on that face, sets the size. Exact when the assumption holds; a table off
+    level by 1 deg leaves about 1 deg of tilt in it, a small fraction of a percent.
+    """
+    ra, rb = _seg(ruler, "The scale line")
+    try:
+        L_mm = float(ruler_mm)
+        W, Hh = float(image_w), float(image_h)
+        g = np.array([float(v) for v in gravity], float)
+    except (TypeError, ValueError):
+        raise SquareUpError("The phone's tilt, the scale line's length and the image size must be numbers.")
+    if g.shape != (3,) or not np.all(np.isfinite(g)) or np.linalg.norm(g) < 1e-6:
+        raise SquareUpError("This photo carries no usable tilt from the phone.")
+    if not (math.isfinite(L_mm) and L_mm > 0 and W > 0 and Hh > 0):
+        raise SquareUpError("The scale line's length and the image size must be positive.")
+    from camera_geometry import default_focal_px
+    f_src = "exif"
+    try:
+        f = float(focal_px) if focal_px else 0.0
+    except (TypeError, ValueError):
+        f = 0.0
+    if not (math.isfinite(f) and f > 0):
+        f, f_src = default_focal_px(W, Hh), "assumed"
+    g = g / np.linalg.norm(g)
+    z = np.array([0.0, 0.0, 1.0])
+    down_deg = math.degrees(math.acos(min(1.0, abs(float(g[2])))))
+    if surface not in ("level", "upright"):
+        surface = "level" if down_deg <= 55.0 else "upright"
+    if surface == "level":
+        nrm = g if g[2] >= 0 else -g
+        x = np.array([1.0, 0.0, 0.0])
+        d1 = x - np.dot(x, nrm) * nrm
+        if np.linalg.norm(d1) < 1e-6:
+            d1 = np.array([0.0, 1.0, 0.0]) - nrm[1] * nrm
+    else:
+        nrm = z - np.dot(z, g) * g                       # the level direction the camera faced
+        if np.linalg.norm(nrm) < 0.2:
+            raise SquareUpError("The phone was pointing almost straight down — for a face "
+                                "standing upright, take the photo from the side.")
+        nrm = nrm / np.linalg.norm(nrm)
+        d1 = np.cross(g, nrm)                            # level, across the face
+    d1 = d1 / np.linalg.norm(d1)
+    d2 = np.cross(nrm, d1)
+    tilt = math.degrees(math.acos(min(1.0, abs(float(nrm[2])))))
+    if tilt > 60.0:
+        raise SquareUpError("The phone was {:.0f}° off square to that face — too steep to square "
+                            "up from its tilt. Retake it nearer square-on.".format(tilt))
+    K = np.array([[f, 0.0, W / 2.0], [0.0, f, Hh / 2.0], [0.0, 0.0, 1.0]])
+    H = _to_mm(np.vstack([d1, d2, nrm]) @ np.linalg.inv(K), ra, rb, L_mm)
+    return {"H": H.tolist(), "tilt_deg": round(tilt, 2), "focal_px": round(f, 1),
+            "focal_source": f_src, "surface": surface, "down_deg": round(down_deg, 1),
+            "converge_deg": None, "width_change_pct": None}
 
 
 def long_sides(points: Sequence) -> Sequence:

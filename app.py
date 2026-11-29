@@ -628,6 +628,9 @@ def on_upload(contents, filename):
     except Exception as e:
         _discard_partial()
         return _upload_failed(f"⚠️ Processing error: {e}")
+    # The rest of what the phone wrote: lens, tilt, time (photo_info.py). Never fails.
+    photo = _photo_info(raw_bytes, img)
+    cal["photo"] = photo
 
     try:
         json_path, _ = save_outputs(out_name, cal, overlay, UPLOAD_DIR)
@@ -673,7 +676,9 @@ def on_upload(contents, filename):
     usable = cal.get("calibration_usable", n_markers > 0)
     log_event("upload", width=int(img.shape[1]), height=int(img.shape[0]), markers_n=n_markers,
               usable=bool(usable), confidence=confidence, marker_mm=cal.get("marker_size_mm"),
-              focal_source=(cal.get("camera") or {}).get("focal_source"))
+              focal_source=(cal.get("camera") or {}).get("focal_source"), photo=_photo_summary(photo))
+    # What the phone's data says about the photo: a 0.5x lens, a slow shutter, a steep tilt.
+    tips = " ".join("📷 " + w["text"] for w in photo.get("warnings") or [] if w.get("code") != "tilted")
     if n_markers == 0 or confidence == "none" or not usable:
         found_something = n_markers > 0 and not usable
         # Kept short: it sits over the photo while the user does the very thing it asks for,
@@ -692,7 +697,11 @@ def on_upload(contents, filename):
             # a screenshot has lost it, and a typical phone lens is assumed instead — close
             # enough for a photo taken nearly square-on, less so the steeper it was. The full
             # tip comes with Square up's result, where it matters; this only flags it.
-            status += " 📷 No camera data in this file (chat apps strip it)."
+            status += (" 📷 Taken with CamScan's camera: the phone's tilt is recorded."
+                       if photo.get("capture") == "camscan" else
+                       " 📷 No camera data in this file (chat apps strip it).")
+        if tips:
+            status += " " + tips
         return _upload_notice(status, viewer)
 
     status = (
@@ -703,6 +712,8 @@ def on_upload(contents, filename):
     # user knows to double-check the scale rather than trusting a wrong value.
     if confidence == "low":
         status += " ⚠️ Auto-calibration is approximate — verify with the Set Scale tool (📐)."
+    if tips:
+        status += " " + tips
     return status, viewer, _UPLOADER_TUCKED, None, "", _BANNER_HIDDEN  # Reset upload for next file
 
 
@@ -712,7 +723,7 @@ def downloads(fname):
 
 
 @server.route("/api/calibrate", methods=["POST"])
-@_logged("calibrate", resp=lambda b, r: {"ok": (b or {}).get("ok"), "error": (b or {}).get("error"), "width": (b or {}).get("width"), "height": (b or {}).get("height"), "markers_n": len(((b or {}).get("calib") or {}).get("markers") or []), "usable": ((b or {}).get("calib") or {}).get("calibration_usable"), "confidence": ((b or {}).get("calib") or {}).get("calibration_confidence"), "focal_source": (((b or {}).get("calib") or {}).get("camera") or {}).get("focal_source")})
+@_logged("calibrate", resp=lambda b, r: {"ok": (b or {}).get("ok"), "error": (b or {}).get("error"), "width": (b or {}).get("width"), "height": (b or {}).get("height"), "markers_n": len(((b or {}).get("calib") or {}).get("markers") or []), "usable": ((b or {}).get("calib") or {}).get("calibration_usable"), "confidence": ((b or {}).get("calib") or {}).get("calibration_confidence"), "focal_source": (((b or {}).get("calib") or {}).get("camera") or {}).get("focal_source"), "photo": _photo_summary(((b or {}).get("calib") or {}).get("photo"))})
 def api_calibrate():
     """Calibrate a photo without opening it: the extra photos of a multi-photo pick.
 
@@ -759,7 +770,26 @@ def api_calibrate():
         from calibration_core import EDGE_MM_DEFAULT
         cal["marker_size_mm"] = float(EDGE_MM_DEFAULT)
     cal["image"] = None
+    cal["photo"] = _photo_info(raw_bytes, img)
     return jsonify(ok=True, calib=cal, width=int(img.shape[1]), height=int(img.shape[0]))
+
+
+def _photo_info(raw_bytes, img):
+    """photo_info.py for an upload: what the phone wrote besides the picture. Never raises."""
+    try:
+        from photo_info import photo_info
+        return photo_info(raw_bytes, int(img.shape[1]), int(img.shape[0]))
+    except Exception as e:
+        print(f"[App] photo info unavailable: {e}")
+        return {"warnings": []}
+
+
+def _photo_summary(photo):
+    try:
+        from photo_info import summary
+        return summary(photo or {})
+    except Exception:
+        return None
 
 
 @server.route("/api/log", methods=["POST"])
@@ -1662,7 +1692,8 @@ def api_square_up():
     Body: { outline: [[x, y], ...], ruler: [[x, y], [x, y]], ruler_mm, image_w, image_h,
             focal_px | null,
             ruler_image: dataURL | null, ruler_box: [x0, y0, k] | null,
-            reference: "auto" | "ruler" | "part" }   (image pixel coords)
+            reference: "auto" | "ruler" | "part" | "phone",
+            gravity: [x, y, z] | null }   (image pixel coords)
     `ruler_image` is the photo round the scale line, cropped at (x0, y0) and scaled by k. The
     ruler's own edges are found in it (ruler_check.py); a ruler is a rectangle for certain,
     which the part may not be, so "auto" squares up from the ruler when its edges are found
@@ -1677,22 +1708,39 @@ def api_square_up():
     read through it is marked as less sure. `ruler_reason` says why the ruler's edges were not
     found (or only one was), or why edges that were found did not square up (`ruler_found`
     true). `partial` and `ruler_reason` are also on a 200 { ok:false } refusal.
+    `gravity` is the phone's tilt when the photo was taken (calib.photo.gravity, from
+    photo_info.py), in the camera's axes. With it, "phone" squares up from the tilt alone
+    (square_up_from_gravity: the face lies level, or stands square to the camera), with no
+    outline needed; "auto" uses it after the ruler and before the part's sides, which assume
+    the part is a rectangle. The reply then also has `surface` ("level" | "upright").
     """
     from flask import jsonify
     from ruler_check import find_ruler_edges, ruler_report
-    from square_up import SquareUpError, long_sides, square_up
+    from square_up import SquareUpError, long_sides, square_up, square_up_from_gravity
 
     data = _json_body()
-    pts = data.get("outline")
-    if not isinstance(pts, list) or not (4 <= len(pts) <= 5000):
-        return jsonify(ok=False, error="Select the part's traced outline first."), 400
+    want = data.get("reference") if data.get("reference") in ("ruler", "part", "phone") else "auto"
+    gravity = data.get("gravity")
     try:
-        ring = [[float(p[0]), float(p[1])] for p in pts]
-    except (TypeError, ValueError, IndexError):
-        return jsonify(ok=False, error="The outline is not a list of points."), 400
-    if not all(math.isfinite(v) for q in ring for v in q):
-        return jsonify(ok=False, error="The outline has non-finite points."), 400
-    want = data.get("reference") if data.get("reference") in ("ruler", "part") else "auto"
+        gravity = [float(v) for v in gravity] if isinstance(gravity, list) and len(gravity) == 3 else None
+        if gravity and (not all(math.isfinite(v) for v in gravity) or math.hypot(*gravity) < 1e-3):
+            gravity = None
+    except (TypeError, ValueError):
+        gravity = None
+    if want == "phone" and gravity is None:
+        return jsonify(ok=False, error="This photo carries no tilt from the phone — take it with "
+                       "📷 Camera + level (or an iPhone's own camera) to use that."), 200
+    pts = data.get("outline")
+    ring = None
+    if want != "phone" or pts:
+        if not isinstance(pts, list) or not (4 <= len(pts) <= 5000):
+            return jsonify(ok=False, error="Select the part's traced outline first."), 400
+        try:
+            ring = [[float(p[0]), float(p[1])] for p in pts]
+        except (TypeError, ValueError, IndexError):
+            return jsonify(ok=False, error="The outline is not a list of points."), 400
+        if not all(math.isfinite(v) for q in ring for v in q):
+            return jsonify(ok=False, error="The outline has non-finite points."), 400
     ruler = data.get("ruler")
     args = (ruler, data.get("ruler_mm"), data.get("image_w"), data.get("image_h"), data.get("focal_px"))
 
@@ -1721,7 +1769,7 @@ def api_square_up():
             print(f"[square_up] ruler edges skipped: {ex}")
             edges, partial = None, False
             ruler_reason = ruler_reason or "the scale line could not be read"
-    elif want != "part":
+    elif want not in ("part", "phone"):
         ruler_reason = "no photo of the ruler was sent"
 
     def refuse(msg, code=200):
@@ -1729,19 +1777,27 @@ def api_square_up():
 
     try:
         sides = None
-        try:
-            sides = long_sides(ring)
-        except SquareUpError:
-            if edges is None:
-                raise
-        res_r = res_p = None
-        err_r = None
-        if edges is not None:
+        if ring is not None:
+            try:
+                sides = long_sides(ring)
+            except SquareUpError:
+                if edges is None and gravity is None:
+                    raise
+        res_r = res_p = res_g = None
+        err_r = err_g = None
+        if edges is not None and want != "phone":
             try:
                 res_r = square_up(edges[0], edges[1], *args, min_converge_deg=0.0)
             except SquareUpError as ex:
                 err_r = ex
-        if sides is not None and (want == "part" or res_r is None):
+        if gravity is not None and (want == "phone" or (want == "auto" and res_r is None)):
+            try:
+                res_g = square_up_from_gravity(gravity, *args)
+            except SquareUpError as ex:
+                if want == "phone":
+                    raise
+                err_g = ex
+        if sides is not None and (want == "part" or (want == "auto" and res_r is None and res_g is None)):
             res_p = square_up(sides[0], sides[1], *args)
         if want == "ruler" and res_r is None:
             raise err_r or SquareUpError("Could not find the ruler's edges along the scale line" +
@@ -1749,14 +1805,16 @@ def api_square_up():
                                          " — draw it down the middle of the ruler, between two numbered marks far apart.")
         if want == "part" and res_p is None:
             raise SquareUpError("This outline has no two long parallel sides to square up from.")
-        if res_r is None and res_p is None:
-            raise err_r or SquareUpError("Could not square up this photo.")
+        if res_r is None and res_p is None and res_g is None:
+            raise err_r or err_g or SquareUpError("Could not square up this photo.")
     except SquareUpError as e:
         return refuse(str(e))
     except Exception as e:
         print(f"[square_up] error: {e}")
         return refuse("Could not square up this photo.", 500)
-    if want == "part" or res_r is None:
+    if want == "phone" or (want == "auto" and res_r is None and res_g is not None):
+        res, ref = res_g, "phone"
+    elif want == "part" or res_r is None:
         res, ref = res_p, "part"
     else:
         res, ref = res_r, "ruler"
@@ -1771,9 +1829,13 @@ def api_square_up():
     other = None
     if ref == "ruler" and sides is not None:
         other = "part"
-    elif ref == "part" and res_r is not None:
+    elif ref in ("part", "phone") and res_r is not None:
         # The ruler is offered whenever squaring up from it worked, one edge or two.
         other = "ruler"
+    elif ref == "phone" and sides is not None:
+        other = "part"
+    elif ref == "part" and gravity is not None and err_g is None:
+        other = "phone"
     part = ruler_report(sides, H) if sides is not None else None
     check = ruler_report(edges, H) if edges is not None else None
     if part is not None and ref == "ruler" and partial:
