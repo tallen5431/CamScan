@@ -2,6 +2,54 @@
 
 # CamScan: from photos to finished parts (merged plan)
 
+## 0. Revised after the owner's answers (read this first)
+
+**What the answers said:**
+- **Jobs:** mostly car parts, and a wide mix: the running-board step pad, hub-cap inserts, spa-nozzle parts.
+- **Where the time goes:** getting the fit right. On the last job a test part had to go to the customer to check that the holes lined up with the mounting points on the truck's steel step.
+- **How customers send things:** photos by email or text. Some own calipers, and some can post the part in.
+- **Hardware:** the PC has an NVIDIA GPU. There is no Mac.
+- **Not answered yet:** STEP files (not ticked, so customers get printed parts); public vs tailnet (not ticked); printers, materials and fasteners.
+
+**What changes:**
+1. **Matching mounting holes becomes the core of Stage 1.** Fit is the bottleneck, and the hardest fit is a hole pattern on a part the owner never sees: the customer's steel step. New and promoted items, ahead of everything else:
+   - **H1. Hole pattern from the mating part.**
+     - Trace the mounting holes from a photo with a tape or ruler laid flat against the mounting face.
+     - Better still, the customer does a **paper rubbing or tracing** of the mounting face (paper taped on, pencil rubbed over the holes) with a ruler drawn or laid on the paper, then photographs it flat or scans it. The paper is flat, so there is no height or tilt error, and it records the true hole centres.
+     - **Typed centre-to-centre distances** from a tape or calipers adjust the traced centres by least squares (moved up from 2.8). Each hole shows its ± and whether it is pinned.
+   - **H2. Fit-check before the real part** (promoted from 1.11). One click exports:
+     - a **1:1 printable PDF** of the hole pattern with a 100 mm check bar, which the customer can print at home and hold against the step. This replaces the mailed test part on many jobs.
+     - a **thin printed hole plate** (2 mm, holes and outline only): minutes to print and cheap to post when paper isn't trusted.
+   - **H3. Slots and car-trim holes.**
+     - Holes can be **slotted** in one direction, with a chosen amount of travel, so a pattern measured within ±1-2 mm still bolts up. This is the standard trick for car parts.
+     - Add **push-pin trim rivets and clip holes** (common 6-9 mm sizes) to the hole-size table, along with **screw bosses**.
+2. **Templates shrink.** The jobs vary too much for a template library. Keep only generic generators: turned parts (revolve), a flat hole plate, and spacers. Drop 2.7's preset list.
+3. **Turned parts and large threads move up to early Stage 2.** Hub-cap inserts and spa-nozzle parts are mostly turned shapes, so revolve from a side photo (2.6) moves to the front of Stage 2. A **coarse-thread generator** is added for spa fittings. Large threads print fine; only fine threads under about M8 stay on the skip list. Size it from calipers (outside diameter) and a thread-pitch gauge, or from counting threads against the ruler, plus the fit profile.
+4. **Posted-in parts get an owner bench capture.** When the part comes to the owner:
+   - calipers plus the in-app camera on a printed mat;
+   - optionally a flatbed scan of flat parts.
+
+   With an NVIDIA GPU, **COLMAP photogrammetry** (BSD licence, CUDA) of a posted-in part becomes a realistic Stage 3 for curved covers. It runs on the owner's PC, as a reference body only.
+5. **Intake follows the email workflow, not a public page.** Stage 1's intake kit becomes:
+   - a **customer photo guide** (a one-page PDF or image to send in reply, no CamScan needed): reference flat on the mounting face, straight-on shots, the rubbing method, and "caliper these 2-4 sizes";
+   - a printable reference sheet.
+
+   Emailed photos are triaged when uploaded: was a reference found, is it big enough, did EXIF survive, was it downsized? A public customer page and its login wait until the owner wants one.
+6. **Lower priority:** analytic STEP faces (2.1), since customers get printed parts and the owner's Fusion touch-ups shrink as features arrive. Also lower: the quote and job board (2.13). Keep the email inbox (3.7) as a later convenience.
+
+**Revised Stage 1 order:**
+1. H1 hole pattern from the mating part, with circles staying circles (1.4) and typed sizes (1.5).
+2. H2 fit-check exports (1:1 PDF and thin plate).
+3. H3 slots, car-trim holes and screw bosses (with 1.7 hole types and 1.8 bosses).
+4. Printer fit profile and shrink (1.6).
+5. Customer photo guide, the rubbing method, and emailed-photo triage (a slimmed 1.13 plus part of 2.14).
+6. A light job log (1.1): Fusion minutes, test parts sent, whether it fit.
+7. Square up together with the height correction (1.12), rounded corners and a bed chamfer (1.9), STEP for Extrude (1.10).
+
+**Still open:** printers, materials and stocked fasteners (needed for the fit profile and hole table); whether CamScan will ever face customers directly; whether there is a flatbed scanner.
+
+---
+
 ## 1. Scores
 
 | Plan | Hours per job | Accuracy gain | Feasible on iPhone web + PC | Effort realism | Grounded in code | Overall |
