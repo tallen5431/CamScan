@@ -55,3 +55,6 @@ dist/
 
 # Diagnostics log (event_log.py)
 logs/
+
+# Server-side settings (fit profiles, hole table overrides)
+data/

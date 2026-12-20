@@ -91,6 +91,64 @@ how the scale was set, whether and how the photo was squared up, the lens and th
 tilt — so a few of them show which way of working reads true on real photos.
 
 --------------------------------------------------------------------------------
+FINISHED PARTS: HOLES, FIT AND CHECKING BEFORE YOU PRINT
+--------------------------------------------------------------------------------
+For custom jobs, where the part has to bolt up first time.
+
+HOLES. In 🧩 Build 3D part each view has "🔩 Holes": every traced hole gets a type —
+clearance, countersink, counterbore, heat-set insert, nut trap, pilot, trim clip (push-pin
+and panel-clip sizes) or plain — and a size; the nearest standard size to the traced one is
+picked for you. Also per hole: the calipers ⌀ (overrides the photo), how deep (blank = all
+the way through), which face it starts from, a slot (travel in mm, so a pattern measured to
+±1-2 mm still bolts up) and a boss (a post or collar round it inside a cover). Hole numbers
+are drawn on the preview. "◠" rounds a view's outside and inside corners.
+
+HOLE SPACING. "📏 Hole spacing": pick two holes and type the centre-to-centre distance from
+calipers or a tape (mm, or with cm / in after it). The holes move, by the least they can, so
+every typed distance is met; plain traced holes move with them. If the distances can't all
+be true together (a typo), the holes stay where they were traced and it says so.
+
+HOLE PATTERN FROM THE MATING PART. The part often has to fit something you never see — a
+truck's steel step, a panel. Trace that: a photo of the mating part with a ruler on it, or a
+pencil rubbing (tape paper over the holes, rub the edges with a pencil, photograph the paper
+flat with a ruler). Use the trace as "Hole pattern" and choose which view it goes on: its
+holes are placed centre on centre, with turn / flip and "Move along" to nudge them. Type the
+spacings on it too.
+
+CHECK THE HOLES BEFORE PRINTING. "📄 Check the holes before printing" exports one view's
+holes, 1:1:
+  - PDF (A4 or Letter). Print at 100 % / actual size and measure the 100 mm bar first. Big
+    patterns are tiled across sheets with registration marks to tape them up (60 sheets at
+    most; use the SVG or the plate past that). Email it to the customer to hold against the
+    mounting points — on many jobs this replaces posting a test part.
+  - Hole plate (STL): a thin ring-and-bar plate of just the holes. Prints in minutes, cheap to
+    post.
+  - SVG, true size in mm, for a laser or a CAD program.
+  "Mirror" draws it for holding against the back face. A mirrored twin's check shows the
+  mirrored holes and says so.
+
+PRINTER FIT. Settings → "🎯 Printer fit" keeps a profile per printer and plastic. Download the
+test coupon and print it. Push a pin of the size shown into the front row: the first notched
+hole it slides into gives the hole compensation (notches × 0.1 mm). Try the peg in the back
+row for slip, snug and press. Caliper the 100 mm bar and its 10 mm height for shrink. "Enter
+results" fills in the numbers; Save. Typed holes are then widened by the compensation (0.2 mm
+until you make a profile), and the STL is scaled up for shrink — STEP/OBJ stay true size.
+
+CUSTOMER PHOTOS BY EMAIL. /guide (linked on the start page and in Settings, with Copy link) is
+a one-page photo guide to send back to a customer: the ruler on the face, straight-on shots,
+the rubbing method, which 2-4 sizes to measure. A photo that comes in with no camera data and
+2048 px or smaller was probably shrunk by the email or chat app: CamScan says so — ask for
+the original ("Actual size" / send as a file).
+
+JOB LOG. "✅ Job done" in the 3D bar records the job type, the minutes still spent in Fusion,
+test parts sent and what you still did by hand; later, whether it fitted. It goes into the
+diagnostics log. After about 10 jobs:
+    python tools/job_report.py camscan-diagnostics-*.json
+shows where the time still goes, which decides what gets built next.
+
+Single-photo (Extrude) parts download as STEP and OBJ too.
+
+--------------------------------------------------------------------------------
 QUICK START: PHOTOS TO 3D PART
 --------------------------------------------------------------------------------
 1) Per view (top, side, end): lay a ruler FLAT ON that face; shoot square-on, ~0.5 m back.

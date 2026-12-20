@@ -81,8 +81,8 @@ def as_manifold(tris):
     import manifold3d as mf
     m = mf.Mesh(vert_properties=np.asarray(tris, np.float32).reshape(-1, 3),
                 tri_verts=np.arange(len(tris) * 3, dtype=np.uint32).reshape(-1, 3))
-    m.merge()
-    return mf.Manifold(m)
+    merged = m.merge()   # manifold3d 4 returns the merged copy; 3.x merged in place
+    return mf.Manifold(merged if isinstance(merged, mf.Mesh) else m)
 
 
 def x_span_at(points, z):

@@ -33,7 +33,7 @@
   function assigned(){
     var job = J(); if(!job || !job.part) return [];
     var p = job.part();
-    return ['top', 'side', 'end', 'cavity'].filter(function(r){ return p.views[r]; });
+    return ['top', 'side', 'end', 'cavity', 'pattern'].filter(function(r){ return p.views[r]; });
   }
 
   // [role, name, what it measures, how to take its photo]. The tip is there because none of
@@ -44,8 +44,14 @@
     ['side',   'Side',   'profile from the side — length × height', 'Camera level with the part and square to its length, ruler against the side face.'],
     ['end',    'End',    'cross-section from the end — width × height', 'Camera level, looking straight along the part, ruler against the end face (not below it).'],
     ['cavity', 'Cavity', 'the inside — what it fits over', 'Straight on to the opening, ruler in the same plane as its edge.'],
+    // Not a view of this part: the holes of the part it bolts to (calib.holes.js).
+    ['pattern', 'Hole pattern', 'the mounting holes of the part this bolts to',
+     'Straight on to its mounting face, ruler flat on it — or a pencil rubbing of it on paper, ruler drawn on.'],
   ];
-  var LABEL = { top:'Top', side:'Side', end:'End', cavity:'Cavity' };
+  var LABEL = { top:'Top', side:'Side', end:'End', cavity:'Cavity', pattern:'Hole pattern' };
+  var PATTERN_NOTE = 'The mounting holes, traced on a photo of the part this bolts to (or a pencil rubbing of it), placed on the target view.';
+  var ALL_ROLES = ['top', 'side', 'end', 'cavity', 'pattern'];
+  function H(){ return window.CalibHoles; }
   // Which of the part's sizes each view shows, in its own (across, up) order — as part_builder's AXES.
   var AXES = { top: ['length', 'width'], side: ['length', 'height'], end: ['width', 'height'] };
   // An outline this far off the sizes the other views already set is more likely the wrong
@@ -162,7 +168,7 @@
 
   // The outlines other views (or the cavity) of this photo follow: never a hole of this one.
   function otherIds(p, here, role){
-    return ['top', 'side', 'end', 'cavity'].filter(function(r){ return r !== role; }).map(function(r){
+    return ALL_ROLES.filter(function(r){ return r !== role; }).map(function(r){
       var w = p.views[r]; return (w && w.source === here && w.ann_id != null) ? w.ann_id : null;
     }).filter(function(id){ return id != null; });
   }
@@ -196,14 +202,19 @@
       }
     }
     storePhoto(role);
+    var was = p.views[role];
     job.setPartView(role, prof);
     p = job.part();
+    keepHoleSettings(was, p.views[role], prof);
+    if(role === 'pattern' && p.views.pattern && !p.views.pattern.target){
+      p.views.pattern.target = ['top', 'side', 'end'].filter(function(r){ return p.views[r]; })[0] || 'top';
+    }
     // A Match factor belongs to the photo, not the outline: a view traced again on a photo
     // already matched (its cavity still carries the factor) takes the same factor, or the
     // cavity and the outline around it would come out at different scales.
     var nv = p.views[role];
     if(nv && nv.scale == null && nv.source){
-      ['top', 'side', 'end', 'cavity'].some(function(r){
+      ALL_ROLES.some(function(r){
         var w = p.views[r];
         if(r === role || !w || w.source !== nv.source || !(Number(w.scale) > 0)) return false;
         nv.scale = w.scale;
@@ -220,13 +231,27 @@
     try{ if(o._dismissTraceDetail) o._dismissTraceDetail(); }catch(e){}
     // Larger first, whichever way the photo was held: "160 × 134", never "134 × 160".
     var s = prof.size_mm ? prof.size_mm.slice().sort(function(a, b){ return b - a; }) : null;
-    var have = ['top', 'side', 'end', 'cavity'].filter(function(r){ return p.views[r]; }).map(function(r){ return LABEL[r]; });
+    var have = ALL_ROLES.filter(function(r){ return p.views[r]; }).map(function(r){ return LABEL[r]; });
     toast('Saved as the ' + LABEL[role] + ' view (' + (s ? s[0].toFixed(1) + ' × ' + s[1].toFixed(1) : '?') + ' mm). ' +
           '3D part views: ' + have.join(', ') + '. ' + missingNote(p.views),
           8000, { label: '🧩 Build 3D part', fn: open });
     var panel = document.getElementById('cal-part-panel');
     if(panel) render();
     return true;
+  }
+
+  // An outline assigned again from the same photo (a re-trace) keeps its holes' sizes and
+  // spacings, its rounded corners and, for a hole pattern, where it goes: they belong to the
+  // part, not to one trace. setPartView keeps only the outline, so carry the rest over; the
+  // holes are found again by id, or by their centres (CalibHoles.rekey).
+  function keepHoleSettings(old, nv, prof){
+    if(!nv) return;
+    if(prof && Array.isArray(prof.hole_ids)) nv.hole_ids = prof.hole_ids.slice();
+    if(!old || old === nv || old.source !== nv.source) return;
+    ['hole_spec', 'pins', 'round_mm', 'fillet_mm', 'target', 'dx_mm', 'dy_mm'].forEach(function(k){
+      if(old[k] != null && nv[k] == null) nv[k] = old[k];
+    });
+    if(H()) H().rekey(nv);
   }
 
   function pick(anchor){
@@ -244,6 +269,11 @@
     var p = J() && J().part ? J().part() : { views: {} };
     var here = J() && J().photoId ? J().photoId() : null;
     ROLES.forEach(function(r){
+      if(r[0] === 'pattern'){
+        var sep = document.createElement('div'); sep.textContent = 'Or not this part at all:';
+        sep.style.cssText = 'font-size:12px;color:#9aa;margin:10px 0 2px;';
+        box.appendChild(sep);
+      }
       var b = document.createElement('button'); b.type = 'button'; b.setAttribute('data-role', r[0]);
       var cur = p.views[r[0]], note = '';
       if(cur){
@@ -252,7 +282,7 @@
           (here && cur.source === here ? 'this photo' : 'another photo') + ') — choosing it replaces that</span>';
       }
       b.innerHTML = '<b>' + esc(r[1]) + '</b> <span style="color:#9aa;font-size:12px;">— ' + esc(r[2]) + '</span>' +
-        '<br><span class="cal-part-tip" style="color:#7f9aa5;font-size:11.5px;">📷 ' + esc(r[3]) + '</span>' + note;
+        '<br><span class="' + (r[0] === 'pattern' ? 'cal-part-tip-pattern' : 'cal-part-tip') + '" style="color:#7f9aa5;font-size:11.5px;">📷 ' + esc(r[3]) + '</span>' + note;
       b.style.cssText = 'display:block;width:100%;text-align:left;min-height:44px;margin:4px 0;padding:8px 10px;' +
         'border-radius:8px;background:#151515;color:#eee;border:1px solid #2a3540;cursor:pointer;';
       b.onclick = function(){ box.remove(); assign(r[0]); };
@@ -283,7 +313,7 @@
     // rough data.mm_per_px (0.16 on a plain test photo), which is not a scale anyone set.
     var noScale = !!(o.isCalibrated && !o.isCalibrated());
     var dropped = [];
-    ['top', 'side', 'end', 'cavity'].forEach(function(r){
+    ALL_ROLES.forEach(function(r){
       var v = p.views[r];
       if(!v || v.ann_id == null || v.source !== here || v.photo_removed) return;
       var alive = (o.ann && o.ann.items || []).some(function(a){ return a.id === v.ann_id && a.type === 'polyline' && a.closed; });
@@ -294,7 +324,13 @@
         return;
       }
       // The holes inside it follow too: a hole traced, dragged or deleted after assigning.
-      if(JSON.stringify(prof.holes || []) !== JSON.stringify(v.holes || [])){ v.holes = prof.holes || []; v.updated = new Date().toISOString(); n++; }
+      if(JSON.stringify(prof.holes || []) !== JSON.stringify(v.holes || []) ||
+         (Array.isArray(prof.hole_ids) && JSON.stringify(prof.hole_ids) !== JSON.stringify(v.hole_ids || null))){
+        v.holes = prof.holes || [];
+        if(Array.isArray(prof.hole_ids)) v.hole_ids = prof.hole_ids.slice();
+        if(H()) H().rekey(v);              // a hole traced again keeps its size
+        v.updated = new Date().toISOString(); n++;
+      }
       if(JSON.stringify([prof.points, prof.mm_per_px, prof.image_height]) !== JSON.stringify([v.points, v.mm_per_px, v.image_height])){
         // The photo's own scale moved under a Match factor (a raised-face offset, a new ruler
         // line, Square up): both correct the same error, and kept together they compounded —
@@ -303,7 +339,7 @@
         var old = Number(v.mm_per_px), now = Number(prof.mm_per_px), k = Number(v.scale);
         if(k > 0 && Math.abs(k - 1) > 1e-6 && old > 0 && now > 0 && Math.abs(now / old - 1) > 0.002){
           dropped.push({ role: r, scale: k });
-          ['top', 'side', 'end', 'cavity'].forEach(function(q){
+          ALL_ROLES.forEach(function(q){
             var w = p.views[q];
             if(!w || (w !== v && !(v.source && w.source === v.source))) return;
             delete w.scale; delete w.scale_undo; delete w.scale_note;
@@ -341,8 +377,43 @@
               rot: v.rot || 0, flip_h: !!v.flip_h, flip_v: !!v.flip_v, source: v.source || '' };
     if(role === 'side' && (v.covers === 'start' || v.covers === 'end')) s.covers = v.covers;
     // The holes traced inside the outline, cut straight through (unless switched off on its row).
-    if(role !== 'cavity' && !v.no_holes && Array.isArray(v.holes) && v.holes.length) s.holes = v.holes;
+    if(role !== 'cavity' && !v.no_holes && Array.isArray(v.holes) && v.holes.length){
+      s.holes = v.holes;
+      // Typed holes and spacings (calib.holes.js), one per hole in the same order.
+      var hs = H() ? H().specsFor(v) : null, pins = H() ? H().pinsFor(v) : null;
+      if(hs) s.hole_specs = hs;
+      if(pins) s.pins = pins;
+    }
+    // Rounded outside / inside corners of the view's outline.
+    if(AXES[role]){
+      if(Number(v.round_mm) > 0) s.round_mm = Number(v.round_mm);
+      if(Number(v.fillet_mm) > 0) s.fillet_mm = Number(v.fillet_mm);
+    }
     return s;
+  }
+  // Why the hole pattern is left out of the build, or null when it goes in.
+  function patternProblem(p){
+    var v = p.views.pattern; if(!v) return null;
+    var t = v.target || 'top';
+    if(!p.views[t]) return 'Its target, the ' + LABEL[t] + ' view, is not set — add it, or pick another target.';
+    if(v.no_holes) return 'Its holes are switched off.';
+    if(!Array.isArray(v.holes) || !v.holes.length) return 'No holes traced inside it yet — trace them on its photo.';
+    return null;
+  }
+  // The fit profile the printer uses (calib.fit.js, when present): hole compensation and shrink.
+  function fitProfile(){
+    var F = window.CalibFit;
+    if(!F || typeof F.active !== 'function') return null;
+    var a = null;
+    try{ a = F.active(); }catch(e){ return null; }
+    if(a && a.profile && typeof a.profile === 'object') a = a.profile;
+    if(!a || typeof a !== 'object') return null;
+    var out = {}, any = false;
+    ['hole_comp_mm', 'shrink_xy_pct', 'shrink_z_pct'].forEach(function(k){
+      var x = Number(a[k]);
+      if(a[k] != null && a[k] !== '' && isFinite(x)){ out[k] = x; any = true; }
+    });
+    return any ? out : null;
   }
   // Give an outline a different role — it was assigned as End and is really the Side — without
   // going back to its photo. Whatever held the target role takes this one's place. Turns and
@@ -374,6 +445,17 @@
       v.rot = views[r].rot || 0; v.flip_h = !!views[r].flip_h; v.flip_v = !!views[r].flip_v;
     });
   }
+  // A response as {ok, error, ...}: the server answers malformed input (a field out of range)
+  // with a plain-text 400 "Invalid input: <reason>", which is shown in words, not as a
+  // generic failure.
+  function readJson(r, fallback){
+    return r.text().then(function(t){
+      try{ return JSON.parse(t); }catch(e){}
+      var reason = String(t || '').replace(/^Invalid input:\s*/, '').trim();
+      if(reason.length > 300 || /^\s*</.test(reason)) reason = '';
+      return { ok: false, error: reason || fallback || ('The server said ' + r.status + '.') };
+    }, function(){ return { ok: false, error: fallback || ('The server said ' + r.status + '.') }; });
+  }
   function lineUp(btn){
     var job = J(); if(!job) return;
     var p = job.part();
@@ -393,7 +475,7 @@
     if(btn){ btn.disabled = true; btn.textContent = '✨ Lining up…'; }
     var b = body(false); b.align = true;
     fetch(apiUrl('api/export/part'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b) })
-      .then(function(r){ return r.json().catch(function(){ return { ok: false, error: 'server error ' + r.status }; }); })
+      .then(function(r){ return readJson(r, 'Could not line the views up.'); })
       .then(function(j){
         if(!j || !j.ok){ setStatus((j && j.error) || 'Could not line the views up.', true); return; }
         var likely = (j.arrangements || []).filter(function(a){ return a.likely; });
@@ -420,9 +502,18 @@
         view: o.cavity_view || 'end', align: o.cavity_align || 'bottom',
         open: o.cavity_open || 'through', depth_mm: o.cavity_depth || null });
     }
+    // The hole pattern (traced on the mating part) goes on its target view.
+    if(p.views.pattern && !patternProblem(p)){
+      var pt = p.views.pattern;
+      views.pattern = Object.assign(viewSpec(pt, 'pattern'), { target: pt.target || 'top',
+        dx_mm: Number(pt.dx_mm) || 0, dy_mm: Number(pt.dy_mm) || 0 });
+    }
     var out = { views: views, depth_mm: o.depth || null,
                 clearance_mm: (o.clearance != null && o.clearance !== '') ? o.clearance : 0.4,
-                wall_mm: o.wall || null, mirror: !!o.mirror, upside_down: !!o.upside_down, preview: !!preview };
+                wall_mm: o.wall || null, mirror: !!o.mirror, upside_down: !!o.upside_down, preview: !!preview,
+                features: true };
+    var fp = fitProfile();
+    if(fp) out.fit_profile = fp;
     if(o.wall && o.open_side === 'top') out.open_side = 'top';
     // Sizes measured on the part itself, which the views are scaled to.
     var known = {};
@@ -460,7 +551,8 @@
   function matchScale(role, f, note){
     var job = J(); if(!job || !(f > 0)) return;
     var p = job.part(), v = p.views[role]; if(!v) return;
-    ['top', 'side', 'end', 'cavity'].forEach(function(r){
+    // The hole pattern too: traced on the same photo, it has the same scale error.
+    ALL_ROLES.forEach(function(r){
       var w = p.views[r];
       if(!w || (w !== v && !(v.source && w.source === v.source))) return;
       var cur = Number(w.scale) > 0 ? Number(w.scale) : 1;
@@ -473,7 +565,7 @@
   function undoScale(role){
     var job = J(); if(!job) return;
     var p = job.part(), v = p.views[role]; if(!v) return;
-    ['top', 'side', 'end', 'cavity'].forEach(function(r){
+    ALL_ROLES.forEach(function(r){
       var w = p.views[r];
       if(!w || (w !== v && !(v.source && w.source === v.source)) || w.scale == null) return;
       var back = Number(w.scale_undo) > 0 ? Number(w.scale_undo) : 1;
@@ -568,6 +660,93 @@
     return { wrap: wrap, el: el, text: text };
   }
 
+  // A small signed number field (a nudge can go either way).
+  function smallNum(id, value, ph, label, signed){
+    var w = document.createElement('label');
+    w.style.cssText = 'display:flex;align-items:center;gap:5px;font-size:12px;color:#9fb2bb;';
+    w.appendChild(document.createTextNode(label));
+    var el = document.createElement('input'); el.type = 'number'; el.step = '0.1'; el.inputMode = 'decimal'; el.id = id;
+    if(!signed) el.min = '0';
+    el.value = (value == null || value === '' || (!signed && !(Number(value) > 0))) ? '' : String(value);
+    el.placeholder = ph || '';
+    el.style.cssText = 'width:74px;min-height:38px;padding:4px 6px;background:#0b1013;border:1px solid #29414c;border-radius:8px;color:#eef;font:13px Segoe UI,system-ui,sans-serif;';
+    w.appendChild(el);
+    return { wrap: w, el: el };
+  }
+  // The hole pattern's row: which view it goes on, and a nudge along that view's axes (it is
+  // centred on the view's outline, turned and flipped by the row's ⟲ ⇋ ⇵).
+  function patternRow(p, v){
+    var job = J(), box = document.createElement('div'); box.id = 'cal-part-pattern';
+    box.style.cssText = 'display:flex;flex-wrap:wrap;gap:6px 12px;align-items:center;margin:-2px 0 8px 10px;font-size:12.5px;color:#9fb2bb;';
+    var note = document.createElement('div'); note.style.cssText = 'flex-basis:100%;font-size:12px;color:#7f9aa5;';
+    note.textContent = PATTERN_NOTE;
+    box.appendChild(note);
+    var tl = document.createElement('label'); tl.style.cssText = 'display:flex;align-items:center;gap:6px;';
+    tl.appendChild(document.createTextNode('Goes on the'));
+    var ts = document.createElement('select'); ts.id = 'cal-part-pattern-target';
+    ts.style.cssText = 'min-height:40px;border-radius:8px;background:#0b1013;color:#eef;border:1px solid #29414c;';
+    ['top', 'side', 'end'].forEach(function(r){
+      var op = document.createElement('option'); op.value = r; op.textContent = LABEL[r] + (p.views[r] ? '' : ' (not set)'); ts.appendChild(op);
+    });
+    ts.value = v.target || 'top';
+    ts.onchange = function(){ v.target = ts.value; job.savePart(); render(); };
+    tl.appendChild(ts); tl.appendChild(document.createTextNode('view'));
+    box.appendChild(tl);
+    var ax = AXES[v.target || 'top'];
+    var fx = smallNum('cal-part-pattern-dx', v.dx_mm, '0', 'Move along ' + ax[0] + ' (mm)', true);
+    var fy = smallNum('cal-part-pattern-dy', v.dy_mm, '0', 'along ' + ax[1] + ' (mm)', true);
+    [fx, fy].forEach(function(f, i){
+      f.el.addEventListener('change', function(){
+        var x = parseFloat(f.el.value), key = i ? 'dy_mm' : 'dx_mm';
+        if(isFinite(x) && x !== 0) v[key] = x; else delete v[key];
+        job.savePart(); schedulePreview();
+      });
+      box.appendChild(f.wrap);
+    });
+    var bad = patternProblem(p);
+    if(bad){
+      var w = document.createElement('div'); w.setAttribute('data-pattern-problem', '1');
+      w.style.cssText = 'flex-basis:100%;font-size:12px;color:#f3c969;';
+      w.textContent = '⚠ Not used yet: ' + bad;
+      box.appendChild(w);
+    }
+    return box;
+  }
+  // Round a view's outside corners and fillet its inside ones (part_builder._round_view): a
+  // small ◠ in the view's row, opening to two fields — closed, it takes no line of its own, so
+  // the 3D view stays in sight under the rows.
+  var cornersOpen = {};
+  function cornerToggle(role, v){
+    var job = J(), det = document.createElement('details'); det.id = 'cal-part-corners-' + role;
+    var set = Number(v.round_mm) > 0 || Number(v.fillet_mm) > 0;
+    function shape(){ det.style.cssText = 'font-size:12px;color:#9fb2bb;' + (det.open ? 'flex-basis:100%;' : ''); }
+    det.open = !!cornersOpen[role]; shape();
+    det.addEventListener('toggle', function(){ cornersOpen[role] = det.open; shape(); });
+    var sum = document.createElement('summary');
+    sum.textContent = '◠' + (set ? ' r ' + (Number(v.round_mm) || 0) + ' / ' + (Number(v.fillet_mm) || 0) : '');
+    sum.title = 'Round corners (' + LABEL[role] + ')'; sum.setAttribute('aria-label', sum.title);
+    sum.style.cssText = 'list-style:none;cursor:pointer;min-width:44px;min-height:44px;box-sizing:border-box;display:inline-flex;align-items:center;' +
+      'justify-content:center;padding:0 8px;border-radius:8px;background:#151515;color:' + (set ? '#9fe6c2' : '#cde') + ';border:1px solid #2a3540;';
+    det.appendChild(sum);
+    var box = document.createElement('div');
+    box.style.cssText = 'display:flex;flex-wrap:wrap;gap:6px 12px;align-items:center;margin-top:6px;';
+    box.appendChild(document.createTextNode('Round corners:'));
+    var fo = smallNum('cal-part-round-' + role, v.round_mm, 'sharp', 'outside r (mm)', false);
+    var fi = smallNum('cal-part-fillet-' + role, v.fillet_mm, 'sharp', 'inside r (mm)', false);
+    [[fo, 'round_mm'], [fi, 'fillet_mm']].forEach(function(f){
+      f[0].el.addEventListener('change', function(){
+        var x = parseFloat(f[0].el.value);
+        if(isFinite(x) && x > 0) v[f[1]] = x; else delete v[f[1]];
+        var on = Number(v.round_mm) > 0 || Number(v.fillet_mm) > 0;
+        sum.textContent = '◠' + (on ? ' r ' + (Number(v.round_mm) || 0) + ' / ' + (Number(v.fillet_mm) || 0) : '');
+        job.savePart(); schedulePreview();
+      });
+      box.appendChild(f[0].wrap);
+    });
+    det.appendChild(box);
+    return det;
+  }
+
   // The size a lone view cannot show, which the "depth" field then stands in for.
   function missingAxis(views){
     var have = {};
@@ -616,6 +795,7 @@
 
     ROLES.forEach(function(r){
       var v = p.views[r[0]];
+      if(r[0] === 'pattern' && !v) return;        // said below the part instead (patternHint)
       var row = document.createElement('div'); row.id = 'cal-part-row-' + r[0];
       row.style.cssText = 'display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:7px 9px;border:1px solid #22303a;border-radius:9px;margin-bottom:6px;';
       var meta = document.createElement('div'); meta.style.cssText = 'flex:1 1 150px;min-width:0;';
@@ -633,7 +813,7 @@
       var nHoles = (v && r[0] !== 'cavity' && Array.isArray(v.holes)) ? v.holes.length : 0;
       meta.innerHTML = '<b>' + esc(r[1]) + '</b> <span style="font-size:12px;color:' + (v ? '#9fe6c2' : '#7f8f98') + ';">' +
         (v ? ((v.size_mm ? v.size_mm[0].toFixed(1) + ' × ' + v.size_mm[1].toFixed(1) + ' mm' : 'set') +
-              ((v.rot || v.flip_h || v.flip_v) ? ' · turned' : '')) : 'not set — ' + esc(r[2])) + '</span>' +
+              ((v.rot || v.flip_h || v.flip_v) ? ' · turned' : '')) : 'not set — ' + esc(r[0] === 'pattern' ? PATTERN_NOTE : r[2])) + '</span>' +
         (scaled ? '<br><span data-scaled="' + r[0] + '" style="font-size:12px;color:#9fd3ff;">scaled ×' + Number(v.scale).toFixed(3) +
                   (v.scale_note ? ' — ' + esc(v.scale_note) : '') + '</span>' : '') +
         (flag ? '<br><span data-flag="' + r[0] + '" style="font-size:12px;color:#f3c969;">⚠ ' + esc(flag) + '</span>'
@@ -678,6 +858,7 @@
         });
         mv.onchange = function(){ if(mv.value) move(r[0], mv.value); };
         row.appendChild(mv);
+        if(AXES[r[0]]) row.appendChild(cornerToggle(r[0], v));
       }
       card.appendChild(row);
       if(v && r[0] === 'side'){
@@ -694,6 +875,14 @@
         sel.onchange = function(){ if(sel.value === 'all') delete v.covers; else v.covers = sel.value; job.savePart(); schedulePreview(); };
         cv.appendChild(sel);
         card.appendChild(cv);
+      }
+      if(v && r[0] === 'pattern') card.appendChild(patternRow(p, v));
+      // 🔩 Holes (n): types, sizes and spacings of the holes traced in this outline.
+      if(v && r[0] !== 'cavity' && H() && (r[0] === 'pattern' || (Array.isArray(v.holes) && v.holes.length))){
+        var isPat = r[0] === 'pattern';
+        card.appendChild(H().section({ role: r[0], v: v, src: isPat ? 'pattern' : 'view',
+          featRole: isPat ? (v.target || 'top') : r[0], name: isPat ? 'hole pattern' : LABEL[r[0]] + ' view',
+          save: function(){ job.savePart(); }, preview: schedulePreview, info: function(){ return lastInfo; } }));
       }
     });
 
@@ -733,6 +922,14 @@
       ck.style.cssText = 'min-height:40px;padding:3px 10px;border-radius:7px;background:rgba(21,26,31,.85);color:#cfe6ee;border:1px solid #29414c;font-size:12px;cursor:pointer;';
       ck.onclick = function(){ window.CalibCheck.part(); };
       bar3.appendChild(ck);
+    }
+    // ✅ Job done (calib.jobdone.js): how the job went, into the job log.
+    if(window.CalibJobDone){
+      var jd = document.createElement('button'); jd.type = 'button'; jd.id = 'cal-part-jobdone'; jd.textContent = '✅ Job done';
+      jd.title = 'Log how this job went: minutes in Fusion, test parts, whether it fitted';
+      jd.style.cssText = 'min-height:40px;padding:3px 10px;border-radius:7px;background:rgba(21,26,31,.85);color:#cfe6ee;border:1px solid #29414c;font-size:12px;cursor:pointer;';
+      jd.onclick = function(){ window.CalibJobDone.open(); };
+      bar3.appendChild(jd);
     }
     v3.appendChild(bar3);
     // Line up's word on the arrangement shown, while the views are still the ones it lined up.
@@ -829,6 +1026,13 @@
     }
     flags.append(cMirror.wrap, cOpenTop.wrap, cUpside.wrap);
     card.appendChild(flags);
+    // The hole pattern of the mating part, until there is one.
+    if(!p.views.pattern && nViews){
+      var ph = document.createElement('div'); ph.id = 'cal-part-pattern-hint';
+      ph.style.cssText = 'font-size:12px;color:#7f9aa5;line-height:1.45;margin:0 0 8px;';
+      ph.textContent = '🔩 Hole pattern (optional): ' + PATTERN_NOTE + ' Select its outline on that photo, then 🧩 Use in 3D part → Hole pattern.';
+      card.appendChild(ph);
+    }
     if(note) card.appendChild(v3);
 
     function num(el){ var v = parseFloat(el.value); return (isFinite(v) && v > 0) ? v : null; }
@@ -876,17 +1080,11 @@
     card.appendChild(notesBox);
 
     // Print bed: kept per viewer, not in the job — it is the printer's, not the part's.
-    var bedRow = document.createElement('div'); bedRow.style.cssText = 'display:flex;flex-wrap:wrap;gap:10px;margin:8px 0 0;';
-    var bd = bed();
-    var fBedX = field('Print bed width (mm)', 'cal-part-bed-x', bd[0]), fBedY = field('Print bed depth (mm)', 'cal-part-bed-y', bd[1]);
-    bedRow.append(fBedX.wrap, fBedY.wrap);
-    card.appendChild(bedRow);
-    [fBedX.el, fBedY.el].forEach(function(el){
-      el.addEventListener('input', function(){
-        var bx = num(fBedX.el), by = num(fBedY.el);
-        if(bx && by){ setBed([bx, by]); if(lastInfo) showInfo(lastInfo, lastBad); }
-      });
-    });
+    card.appendChild(bedRowEl());
+    // 📄 The holes on paper or a thin plate first (calib.fit.js).
+    if(window.CalibFit && typeof window.CalibFit.checkSection === 'function'){
+      var fcs = window.CalibFit.checkSection(); if(fcs) card.appendChild(fcs);
+    }
 
     // Status and downloads stay in sight at the bottom: on a phone the dialog is three
     // screens tall, and a refused build used to say why only at the very end of it.
@@ -925,7 +1123,17 @@
   // and nothing said so until the slicer did. Every slicer can cut a part; this says how many
   // pieces and where, before the download.
   var BED_KEY = 'camscan.printBed';
+  // A saved printer profile (🎯 Printer fit, calib.fit.js) knows its bed; the built-in Default,
+  // never saved, leaves it to the fields here.
+  function profileBed(){
+    var F = window.CalibFit, a = null;
+    if(!F || typeof F.active !== 'function') return null;
+    try{ a = F.active(); }catch(e){ return null; }
+    if(!a || !a.updated || !Array.isArray(a.bed_mm) || !(Number(a.bed_mm[0]) > 0) || !(Number(a.bed_mm[1]) > 0)) return null;
+    return { bed: [Number(a.bed_mm[0]), Number(a.bed_mm[1])], name: a.name || '' };
+  }
   function bed(){
+    var pb = profileBed(); if(pb) return pb.bed;
     try{
       var b = JSON.parse(localStorage.getItem(BED_KEY));
       if(Array.isArray(b) && Number(b[0]) > 0 && Number(b[1]) > 0) return [Number(b[0]), Number(b[1])];
@@ -933,6 +1141,46 @@
     return [256, 256];
   }
   function setBed(b){ try{ localStorage.setItem(BED_KEY, JSON.stringify(b)); }catch(e){} }
+  // The bed row: the printer profile's bed and a link to 🎯 Printer fit, or the two fields.
+  function bedRowEl(){
+    var row = document.createElement('div'); row.id = 'cal-part-bedrow';
+    row.style.cssText = 'display:flex;flex-wrap:wrap;gap:10px;margin:8px 0 0;align-items:flex-end;';
+    var F = window.CalibFit, pb = profileBed();
+    if(pb){
+      var t = document.createElement('div'); t.id = 'cal-part-bed-profile';
+      t.style.cssText = 'flex:1 1 220px;font-size:12.5px;color:#9fb2bb;line-height:1.45;';
+      t.textContent = 'Print bed ' + pb.bed[0].toFixed(0) + ' × ' + pb.bed[1].toFixed(0) + ' mm, from the printer profile “' + pb.name + '”.';
+      row.appendChild(t);
+    }else{
+      var bd = bed();
+      var fx = field('Print bed width (mm)', 'cal-part-bed-x', bd[0]), fy = field('Print bed depth (mm)', 'cal-part-bed-y', bd[1]);
+      row.append(fx.wrap, fy.wrap);
+      var pos = function(el){ var v = parseFloat(el.value); return (isFinite(v) && v > 0) ? v : null; };
+      [fx.el, fy.el].forEach(function(el){
+        el.addEventListener('input', function(){
+          var bx = pos(fx.el), by = pos(fy.el);
+          if(bx && by){ setBed([bx, by]); if(lastInfo) showInfo(lastInfo, lastBad); }
+        });
+      });
+    }
+    if(F && typeof F.open === 'function'){
+      var b = document.createElement('button'); b.type = 'button'; b.id = 'cal-part-fit-open'; b.textContent = '🎯 Printer fit';
+      b.title = 'Hole compensation, shrink and bed size of your printer, and the test coupon that measures them';
+      b.style.cssText = 'min-height:38px;padding:4px 12px;border-radius:8px;background:#151a1f;color:#cfe6ee;border:1px solid #29414c;' +
+        'font:600 12.5px Segoe UI,system-ui,sans-serif;cursor:pointer;';
+      b.onclick = function(){ F.open(); };
+      row.appendChild(b);
+    }
+    return row;
+  }
+  // A printer profile saved or chosen while the dialog is open: its bed, and a new preview
+  // (body() sends its hole compensation and shrink).
+  document.addEventListener('camscan-fit-changed', function(){
+    var old = document.getElementById('cal-part-bedrow'); if(!old) return;
+    old.parentNode.replaceChild(bedRowEl(), old);
+    if(lastInfo) showInfo(lastInfo, lastBad);
+    schedulePreview();
+  });
   // Does an L × W footprint lie on a bed, square to it or turned towards the diagonal?
   function fitsBed(L, W, b){
     for(var d = 0; d <= 90; d += 0.5){
@@ -1071,6 +1319,7 @@
         .filter(Boolean).join(', ') + ' (typed — no Side view).');
     }
     (info.warnings || []).forEach(function(w){ if(!fitWarn[w]) lines.push('⚠️ ' + esc(w)); });
+    if(info.warnings_more) lines.push('⚠️ And ' + Number(info.warnings_more) + ' more: see the preview.');
     var flat = !bedBad(info);
     if(info.note){
       lines.push(esc(flat ? info.note : info.note.replace(/ — ready to print \(no supports\)/g, ' — not ready to print (the deck is not flat)')));
@@ -1178,7 +1427,7 @@
       return;
     }
     fetch(apiUrl('api/export/part'), { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(b) })
-      .then(function(r){ return r.json().catch(function(){ return { ok:false, error:'The server could not build a preview.' }; }); })
+      .then(function(r){ return readJson(r, 'The server could not build a preview.'); })
       .then(function(j){
         if(my !== seq) return;                      // a newer preview is on its way
         if(!j || !j.ok){
@@ -1187,15 +1436,17 @@
           setStatus(esc((j && j.error) || 'Could not build the part.') + measuredLine(j) +
                     matchButtons(mismatchOf(j), j && j.measured_mm), true);
           setDownloads(false);
+          if(H()) H().refresh();
           return;
         }
         setDownloads(true);
-        drawPreview(pv, j.preview);
+        lastInfo = j.info || {}; lastBad = !!(lastInfo.warnings && lastInfo.warnings.length);
+        drawPreview(pv, j.preview, lastInfo);
         mesh3d = (j.preview && j.preview.mesh) || null;
         view3d.fit = null;                          // a new part: fit the view to it again
         draw3d();
-        lastInfo = j.info || {}; lastBad = !!(lastInfo.warnings && lastInfo.warnings.length);
         showInfo(lastInfo, lastBad);
+        if(H()) H().refresh();                      // each hole's cut size, the spacings' after
       })
       .catch(function(e){ if(my === seq){ setDownloads(false); setStatus('Preview needs the server (' + esc(e.message) + ').', true); } });
   }
@@ -1363,7 +1614,9 @@
   // Three-view drawing, laid out like an engineering drawing: Top above Side (sharing the
   // length axis), End beside Side (sharing the height axis). Filled = the part that will be
   // built; blue line = the traced outline; dashed orange = the cavity.
-  function drawPreview(host, pv){
+  // `info`: the build's report — each hole is numbered where it lands (as in 🔩 Holes), and a
+  // hole pattern's outline is drawn dashed where it was placed.
+  function drawPreview(host, pv, info){
     var vws = (pv && pv.views) || {};
     function bbox(polys){
       var lo = [Infinity, Infinity], hi = [-Infinity, -Infinity];
@@ -1404,6 +1657,24 @@
       out.push('<path d="' + pv.cavity.outline.map(function(poly){ return path(poly, pc); }).join(' ') +
         '" fill="none" stroke="#ff9f43" stroke-width="1.5" stroke-dasharray="5 3"/>');
     }
+    var fo = info && info.feature_outlines, fs = (info && info.features) || [];
+    var tgt = fs.filter(function(f){ return f.src === 'pattern'; }).map(function(f){ return f.role; })[0];
+    if(fo && fo.pattern && tgt && panels[tgt]){
+      out.push('<path data-pattern-outline="' + tgt + '" d="' + path(fo.pattern, panels[tgt]) +
+        '" fill="none" stroke="#c39bff" stroke-width="1.2" stroke-dasharray="4 3"/>');
+    }
+    fs.forEach(function(f){
+      var pn = panels[f.role];
+      if(!pn || !isFinite(f.u) || !isFinite(f.v)) return;
+      var sx = pad + (pn[0] + f.u) * k, sy = pad + 14 + (pn[1] + pn[3] - f.v) * k;
+      var pat = f.src === 'pattern', txt = (pat ? 'P' : '') + (f.i + 1), w = 7 + 4 * txt.length;
+      out.push('<g data-hole-num="' + f.role + ':' + (pat ? 'pattern' : 'view') + ':' + f.i + '">' +
+        '<rect x="' + (sx + 3).toFixed(1) + '" y="' + (sy - 15).toFixed(1) + '" width="' + w + '" height="13" rx="6" fill="' +
+        (pat ? '#3b2a57' : '#10303a') + '" stroke="' + (pat ? '#c39bff' : '#9fe6c2') + '" stroke-width="0.8" opacity="0.92"/>' +
+        '<text x="' + (sx + 3 + w / 2).toFixed(1) + '" y="' + (sy - 5).toFixed(1) + '" fill="' + (pat ? '#e2d2ff' : '#9fe6c2') +
+        '" font-size="10" font-weight="700" text-anchor="middle" font-family="Segoe UI,system-ui,sans-serif">' + esc(txt) + '</text>' +
+        '<circle cx="' + sx.toFixed(1) + '" cy="' + sy.toFixed(1) + '" r="1.6" fill="' + (pat ? '#c39bff' : '#9fe6c2') + '"/></g>');
+    });
     out.push('</svg>');
     host.innerHTML = out.join('');
   }

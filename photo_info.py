@@ -17,6 +17,12 @@ and without ever failing an upload:
   * WHEN it was taken (to put several photos in the order they were taken), the exposure
     (a long one blurs edges) and the phone's make and model (for the diagnostics log).
 
+  * Whether it is the ORIGINAL. A photo sent by email or a messaging app is often squeezed
+    on the way: the camera data is stripped and the picture shrunk to 2048 px or less on its
+    long side, which loses the fine detail a hole edge needs. `provenance` says how much
+    camera data survived (exif: full | partial | none) and the long side in px, and a
+    'downsized' warning asks for the original (Mail's "Actual size", or sent as a file).
+
 Never read: location (the GPS block is never followed), serial numbers, owner names.
 
     photo_info(jpeg_bytes, display_w, display_h) -> dict (see _empty())
@@ -44,6 +50,7 @@ LONG_EXPOSURE_S = 1.0 / 15.0               # handheld, slower than this smears a
 TOP_MAX_DEG = 35.0                         # optical axis within this of straight down: a Top view
 SIDE_MIN_DEG = 55.0                        # within 35 deg of horizontal: a Side or End view
 STEEP_TOP_DEG = 8.0                        # a Top view further off than this is worth a word
+DOWNSIZED_MAX_PX = 2048                    # email / messages squeeze a photo to this or less
 
 
 def _empty() -> Dict[str, Any]:
@@ -51,7 +58,7 @@ def _empty() -> Dict[str, Any]:
             "focal_mm": None, "focal_35mm": None, "lens_kind": None, "digital_zoom": None,
             "taken": None, "exposure_s": None, "iso": None, "orientation": None,
             "gravity": None, "gravity_source": None, "level_deg": None, "role_hint": None,
-            "capture": None, "warnings": []}
+            "capture": None, "provenance": None, "warnings": []}
 
 
 def _ifd(buf: bytes, base: int, off: int, le: bool, follow: bool) -> Dict[int, Any]:
@@ -213,6 +220,49 @@ def gravity_level(g) -> Optional[Dict[str, Any]]:
 
 def photo_info(data: bytes, display_w: int = 0, display_h: int = 0) -> Dict[str, Any]:
     """What the photo says about how it was taken. Never raises; unknown fields are None."""
+    info = _read(data, display_w, display_h)
+    exif_date = bool(info.pop("_exif_date", False))
+    try:
+        prov = provenance(info, display_w, display_h, exif_date)
+        info["provenance"] = prov
+        if is_downsized(info, prov):
+            info["warnings"] = list(info.get("warnings") or []) + [{"code": "downsized", "text":
+                f"This looks like a squeezed copy (no camera data, {prov['long_side_px']} px on the "
+                "long side) — email and messages shrink photos and fine detail is lost. Ask for the "
+                "original photo: Mail's 'Actual size', or sent as a file."}]
+    except Exception:
+        pass
+    return info
+
+
+_CAMERA_FIELDS = ("make", "model", "lens", "focal_mm", "focal_35mm", "exposure_s", "iso")
+
+
+def provenance(info: Dict[str, Any], display_w: int = 0, display_h: int = 0,
+               exif_date: bool = False) -> Dict[str, Any]:
+    """How much camera data survived, and the photo's long side in px.
+    exif: 'full' = make, model and the time it was taken; 'none' = no camera data at all
+    (no make, model, date, lens, focal length or exposure); 'partial' = anything between."""
+    try:
+        long_side = int(max(int(display_w or 0), int(display_h or 0)))
+    except (TypeError, ValueError):
+        long_side = 0
+    has_date = bool(exif_date)
+    any_cam = has_date or any(info.get(k) not in (None, "") for k in _CAMERA_FIELDS)
+    full = bool(info.get("make") and info.get("model") and has_date)
+    return {"exif": "full" if full else ("partial" if any_cam else "none"),
+            "long_side_px": long_side if long_side > 0 else None}
+
+
+def is_downsized(info: Dict[str, Any], prov: Dict[str, Any]) -> bool:
+    """A copy squeezed by email or messages: no camera data at all and a long side of
+    DOWNSIZED_MAX_PX or less. CamScan's own camera writes no EXIF, so its photos never count."""
+    ls = prov.get("long_side_px") or 0
+    return (prov.get("exif") == "none" and info.get("capture") != "camscan"
+            and 0 < ls <= DOWNSIZED_MAX_PX)
+
+
+def _read(data: bytes, display_w: int = 0, display_h: int = 0) -> Dict[str, Any]:
     info = _empty()
     try:
         if not data or len(data) < 4 or data[0] != 0xFF or data[1] != 0xD8:
@@ -252,6 +302,7 @@ def photo_info(data: bytes, display_w: int = 0, display_h: int = 0) -> Dict[str,
             if off and len(off) == 6 and off[0] in "+-" and off[3] == ":":
                 iso_t += off
             info["taken"] = iso_t
+            info["_exif_date"] = True
         f35 = info["focal_35mm"]
         if f35:
             info["lens_kind"] = ("ultrawide" if f35 < ULTRAWIDE_MAX_35MM else
@@ -311,6 +362,8 @@ def _warnings(info: Dict[str, Any]) -> List[Dict[str, str]]:
 
 def summary(info: Dict[str, Any]) -> Dict[str, Any]:
     """The fields worth a line in the diagnostics log (no warnings text, no times)."""
-    return {k: info.get(k) for k in ("make", "model", "focal_35mm", "lens_kind", "digital_zoom",
-                                     "exposure_s", "iso", "gravity_source", "level_deg",
-                                     "role_hint", "capture")}
+    out = {k: info.get(k) for k in ("make", "model", "focal_35mm", "lens_kind", "digital_zoom",
+                                    "exposure_s", "iso", "gravity_source", "level_deg",
+                                    "role_hint", "capture", "provenance")}
+    out["warn"] = [w.get("code") for w in (info.get("warnings") or []) if isinstance(w, dict)]
+    return out

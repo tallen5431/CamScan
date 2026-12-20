@@ -254,7 +254,17 @@ def _part_req(d):
             vv[role] = {"points_n": len(v.get("points") or []), "holes_n": len(v.get("holes") or []),
                         "rot": v.get("rot"), "flip_h": v.get("flip_h"), "flip_v": v.get("flip_v"),
                         "scale": v.get("scale"), "covers": v.get("covers")}
+            specs = v.get("hole_specs")
+            if isinstance(specs, list):
+                vv[role]["specs_n"] = sum(1 for x in specs if x)
+            if isinstance(v.get("pins"), list):
+                vv[role]["pins_n"] = len(v["pins"])
+            for k in ("round_mm", "fillet_mm", "target"):
+                if v.get(k) is not None:
+                    vv[role][k] = v.get(k) if isinstance(v.get(k), (int, float, str)) else "?"
     return {"views": vv, "preview": bool(d.get("preview")), "format": d.get("format"), "align": bool(d.get("align")),
+            "fit_profile": d.get("fit_profile") if isinstance(d.get("fit_profile"), dict) else None,
+            "features": bool(d.get("features")),
             "depth_mm": d.get("depth_mm"), "wall_mm": d.get("wall_mm"), "open_side": d.get("open_side"),
             "known_mm": d.get("known_mm"), "axis_source": d.get("axis_source"), "ends": d.get("ends"),
             "section": d.get("section"), "mirror": d.get("mirror"), "upside_down": d.get("upside_down")}
@@ -279,7 +289,8 @@ def _part_resp(b, r):
     if isinstance(info, dict):
         out["info"] = {k: info.get(k) for k in ("kind", "size_mm", "volume_mm3", "triangles", "fits", "warnings",
                                                  "holes_cut", "deskew", "bed_contact", "plate_down", "orientation",
-                                                 "open_side", "measured_mm", "flattened_mm") if k in info}
+                                                 "open_side", "measured_mm", "flattened_mm", "features_cut", "pins",
+                                                 "shrink", "rounded") if k in info}
     return out
 # Enforce max upload size
 server.config["MAX_CONTENT_LENGTH"] = MAX_CONTENT_BYTES
@@ -676,9 +687,12 @@ def on_upload(contents, filename):
     usable = cal.get("calibration_usable", n_markers > 0)
     log_event("upload", width=int(img.shape[1]), height=int(img.shape[0]), markers_n=n_markers,
               usable=bool(usable), confidence=confidence, marker_mm=cal.get("marker_size_mm"),
-              focal_source=(cal.get("camera") or {}).get("focal_source"), photo=_photo_summary(photo))
-    # What the phone's data says about the photo: a 0.5x lens, a slow shutter, a steep tilt.
+              focal_source=(cal.get("camera") or {}).get("focal_source"), photo=_photo_summary(photo),
+              provenance=photo.get("provenance"))
+    # What the phone's data says about the photo: a 0.5x lens, a slow shutter, a steep tilt,
+    # or a copy squeezed by email/messages (photo_info 'downsized': ask for the original).
     tips = " ".join("📷 " + w["text"] for w in photo.get("warnings") or [] if w.get("code") != "tilted")
+    downsized = any(w.get("code") == "downsized" for w in photo.get("warnings") or [])
     if n_markers == 0 or confidence == "none" or not usable:
         found_something = n_markers > 0 and not usable
         # Kept short: it sits over the photo while the user does the very thing it asks for,
@@ -692,7 +706,7 @@ def on_upload(contents, filename):
             "anything of known length (or tap the 4 corners of a known rectangle — that also "
             "corrects camera angle)."
         )
-        if not focal_px:
+        if not focal_px and not downsized:      # 'downsized' already says the data is gone
             # Square up uses the lens's focal length. A photo passed through a chat app or
             # a screenshot has lost it, and a typical phone lens is assumed instead — close
             # enough for a photo taken nearly square-on, less so the steeper it was. The full
@@ -836,6 +850,15 @@ def marker_file(name):
     return send_from_directory(MARKERS_DIR, name, as_attachment=False)
 
 
+@server.route("/guide")
+def photo_guide():
+    """The customer photo guide (photo_guide.py): one printable, phone-friendly page to link
+    or send in reply to a customer's email. Self-contained: no outside files."""
+    from flask import Response
+    from photo_guide import GUIDE_HTML
+    return Response(GUIDE_HTML, mimetype="text/html", headers={"Cache-Control": "no-cache"})
+
+
 @server.route("/api/export/dxf", methods=["POST"])
 def export_dxf():
     """DXF export endpoint for CAD software integration.
@@ -964,8 +987,10 @@ def export_stl():
     (see solid_export.build_shell). Most replacement covers are that shape, and the solid
     version of one is several times the plastic and will not fit over what it covers.
 
-    Body: { geometry: [...], mm_per_px, image_height }
-    Returns the STL, or 400/422 with a reason. Refuses rather than returning a leaky mesh:
+    Body: { geometry: [...], mm_per_px, image_height, format: stl|step|obj }
+    Returns the STL (default), or STEP / OBJ for editing in CAD (cad_export: one face per flat
+    face, as export_part writes them; a cover comes as traced, Z up, not plate-down), or
+    400/422 with a reason. Refuses rather than returning a leaky mesh:
     a slicer either rejects one or, worse, silently prints it wrong.
     """
     from flask import Response
@@ -980,6 +1005,9 @@ def export_stl():
     if not isinstance(geometry, list) or not geometry:
         return "No geometry provided", 400
     geometry = [g for g in geometry if isinstance(g, dict)]
+    fmt = data.get("format") or "stl"
+    if fmt not in ("stl", "step", "obj"):
+        return "Format must be stl, step or obj", 400
 
     try:
         raw_scale = data.get("mm_per_px", None)
@@ -1055,13 +1083,25 @@ def export_stl():
         # Never hand a slicer a leaky mesh; it either refuses it or prints it wrong.
         return "Could not build a watertight solid from this profile.", 422
 
-    dxf_fd, stl_path = tempfile.mkstemp(suffix=".stl")
+    dxf_fd, stl_path = tempfile.mkstemp(suffix="." + fmt)
     os.close(dxf_fd)
     try:
-        header = ("CamScan cover, plate-down" if info.get("kind") == "shell"
-                  else "CamScan extruded profile")
-        if not write_binary_stl(tris, stl_path, header):
-            return "Could not write the STL", 500
+        if fmt == "stl":
+            header = ("CamScan cover, plate-down" if info.get("kind") == "shell"
+                      else "CamScan extruded profile")
+            if not write_binary_stl(tris, stl_path, header):
+                return "Could not write the STL", 500
+        else:
+            # STEP / OBJ are for editing in CAD, where a part is expected as traced, Z up: turn
+            # a cover back over (the plate-down turn is its own inverse), as export_part does.
+            import cad_export
+            from solid_export import _print_orientation
+            cad_tris = _print_orientation(tris, abs(depth_mm)) if info.get("kind") == "shell" else tris
+            try:
+                (cad_export.write_step if fmt == "step" else cad_export.write_obj)(cad_tris, stl_path)
+            except Exception as e:
+                print(f"[STL Export] {fmt} export error: {e}")
+                return f"Could not write the {fmt.upper()} file", 500
         with open(stl_path, "rb") as f:
             payload = f.read()
     except Exception as e:
@@ -1073,8 +1113,8 @@ def export_stl():
         except OSError:
             pass
 
-    print(f"[STL Export] {rep['triangles']} triangles, {rep['volume_mm3'] / 1000.0:.1f} cm3")
-    headers = {"Content-Disposition": "attachment; filename=part.stl",
+    print(f"[STL Export] {fmt} {rep['triangles']} triangles, {rep['volume_mm3'] / 1000.0:.1f} cm3")
+    headers = {"Content-Disposition": f"attachment; filename=part.{fmt}",
                "X-CamScan-Triangles": str(rep["triangles"]),
                "X-CamScan-Volume-MM3": f"{rep['volume_mm3']:.1f}",
                "X-CamScan-Kind": str(info.get("kind") or "solid")}
@@ -1085,7 +1125,8 @@ def export_stl():
         # Headers are latin-1 on the wire; the notes are plain ASCII, but never risk a 500
         # over a dash.
         headers["X-CamScan-Note"] = str(info["note"]).encode("ascii", "replace").decode()
-    return Response(payload, mimetype="model/stl", headers=headers)
+    mime = {"stl": "model/stl", "step": "model/step", "obj": "model/obj"}[fmt]
+    return Response(payload, mimetype=mime, headers=headers)
 
 
 def _num(value, default=None):
@@ -1097,6 +1138,161 @@ def _num(value, default=None):
     if not math.isfinite(v):
         raise ValueError("not finite")
     return v
+
+
+def _part_request(data):
+    """The keyword arguments for part_builder.build_part from an /api/export/part body (every
+    field but preview, format and align, which the endpoint reads itself), checked: raises
+    ValueError (a 400) for anything malformed. Shared with the endpoints that build the same
+    part for another purpose (a fit check). See export_part for the body."""
+    import hole_features
+    raw_views = data.get("views")
+    if not isinstance(raw_views, dict):
+        raise ValueError("No views provided")
+
+    def _spec(entry, what):
+        if not isinstance(entry, dict):
+            raise ValueError(f"{what} is not an object")
+        mpp = _num(entry.get("mm_per_px"), 1.0)
+        if not (mpp and mpp > 0):
+            raise ValueError(f"{what} has no usable scale")
+        ih = _num(entry.get("image_height"), 0.0) or None
+        pts = _points_mm(entry.get("points"), mpp, ih)
+        if pts is None:
+            raise ValueError(f"{what} points are not usable")
+        try:
+            rot = int(entry.get("rot") or 0) % 4
+        except (TypeError, ValueError, OverflowError):     # OverflowError: JSON Infinity
+            raise ValueError(f"{what} rotation is not a number")
+        covers = entry.get("covers") or "all"
+        if covers not in ("all", "start", "end"):
+            raise ValueError(f"{what} coverage must be all, start or end")
+        # The dialog's Match buttons and fine turn; part_builder checks their ranges.
+        scale = _num(entry.get("scale"), 1.0)
+        rot_deg = _num(entry.get("rot_deg"), 0.0)
+        # The holes traced inside the outline (cut through the part): each converted exactly
+        # as the outline is, so it keeps its place in it. A hole that is not a usable ring is
+        # dropped; the part still builds from its outline. Its size (hole_specs) goes with it,
+        # and the typed distances (pins) are renumbered to the holes that are kept.
+        raw_holes = entry.get("holes")
+        holes, kept = [], []
+        if raw_holes not in (None, ""):
+            if not isinstance(raw_holes, list):
+                raise ValueError(f"{what} holes are not a list")
+            if len(raw_holes) > MAX_PROFILE_HOLES:
+                raise ValueError(f"{what} has too many holes ({len(raw_holes)}; at most {MAX_PROFILE_HOLES})")
+            for k, h in enumerate(raw_holes):
+                hp = _points_mm(h, mpp, ih)
+                if hp is not None:
+                    holes.append(hp)
+                    kept.append(k)
+        n_raw = len(raw_holes) if isinstance(raw_holes, list) else 0
+        name = f"{what} view" if what in ("top", "side", "end") else what
+        specs = hole_features.normalize_specs(entry.get("hole_specs"), n_raw, name)
+        pins = hole_features.normalize_pins(entry.get("pins"), n_raw, name)
+        renum = {k: j for j, k in enumerate(kept)}
+        for p in pins:
+            if p["a"] not in renum or p["b"] not in renum:
+                raise ValueError(f"{name} has a typed distance to a hole that could not be read")
+        out = {"points": pts, "holes": holes, "rot": rot, "flip_h": bool(entry.get("flip_h")),
+               "flip_v": bool(entry.get("flip_v")), "covers": covers,
+               "scale": scale, "rot_deg": rot_deg, "keep_tilt": bool(entry.get("keep_tilt")),
+               "source": str(entry.get("source") or "")[:500],
+               "round_mm": _num(entry.get("round_mm")), "fillet_mm": _num(entry.get("fillet_mm"))}
+        if any(specs):
+            out["hole_specs"] = [specs[k] for k in kept]
+        if pins:
+            out["pins"] = [dict(p, a=renum[p["a"]], b=renum[p["b"]]) for p in pins]
+        return out
+
+    def _obj(value, what):
+        if value is None or value == "":
+            return None
+        if not isinstance(value, dict):
+            raise ValueError(f"{what} is not an object")
+        return value
+
+    views = {}
+    for role in ("top", "side", "end"):
+        if raw_views.get(role):
+            views[role] = _spec(raw_views[role], role)
+    if raw_views.get("pattern"):
+        # Holes traced on the MATING part (its photo, or a rubbing of its mounting face),
+        # placed on one of this part's views: see part_builder._pattern.
+        pat = raw_views["pattern"]
+        views["pattern"] = _spec(pat, "hole pattern")
+        if pat.get("target") not in ("top", "side", "end"):
+            raise ValueError("the hole pattern's target must be top, side or end")
+        views["pattern"].update(target=pat["target"], dx_mm=_num(pat.get("dx_mm"), 0.0),
+                                dy_mm=_num(pat.get("dy_mm"), 0.0))
+    cavity = None
+    if raw_views.get("cavity"):
+        c = raw_views["cavity"]
+        cavity = _spec(c, "cavity")
+        cavity["view"] = c.get("view")
+        cavity["align"] = c.get("align") or "bottom"
+        cavity["open"] = c.get("open") or "through"
+        cavity["depth_mm"] = _num(c.get("depth_mm"))
+        host = views.get(cavity["view"]) if isinstance(cavity["view"], str) else None
+        cavity["same_photo"] = bool(host and cavity["source"] and host["source"] == cavity["source"])
+    known = _obj(data.get("known_mm"), "known_mm")
+    axis_src = _obj(data.get("axis_source"), "axis_source")
+    ends_in = _obj(data.get("ends"), "ends")
+    sec_in = _obj(data.get("section"), "section")
+    return {
+        "views": views, "cavity": cavity,
+        "depth_mm": _num(data.get("depth_mm")),
+        "clearance_mm": _num(data.get("clearance_mm"), 0.0),
+        "wall_mm": _num(data.get("wall_mm")),
+        "mirror": bool(data.get("mirror")), "upside_down": bool(data.get("upside_down")),
+        "known_mm": {k: _num(known.get(k)) for k in ("length", "width", "height")} if known else None,
+        "axis_source": ({str(k)[:20]: (str(v)[:20] if v else None) for k, v in axis_src.items()}
+                        if axis_src else None),
+        "ends": ({"slope_deg": _num(ends_in.get("slope_deg"), 0.0),
+                  "radius_mm": _num(ends_in.get("radius_mm"), 0.0)} if ends_in else None),
+        "section": ({"draft_deg": _num(sec_in.get("draft_deg"), 0.0),
+                     "radius_mm": _num(sec_in.get("radius_mm"), 0.0)} if sec_in else None),
+        "open_side": "top" if data.get("open_side") == "top" else "below",
+        "fit_profile": hole_features.normalize_fit_profile(data.get("fit_profile")),
+        "features": bool(data.get("features")),
+    }
+
+
+def _features_header(info, limit=4000):
+    """info.features (and pins), cut down to fit in the X-CamScan-Info header: the first
+    holes that fit within `limit` characters, and how many were left out."""
+    import json as _json
+    out = {}
+    feats = info.get("features") or []
+    keep = []
+    size = 2
+    for f in feats:
+        item = {k: f.get(k) for k in ("role", "src", "i", "u", "v", "d_cut", "type", "size", "label",
+                                      "boss", "moved_mm")}
+        n = len(_json.dumps(item, ensure_ascii=True)) + 1
+        if size + n > limit:
+            break
+        keep.append(item)
+        size += n
+    if feats:
+        out["features"] = keep
+        if len(keep) < len(feats):
+            out["features_more"] = len(feats) - len(keep)
+    pins = info.get("pins")
+    if pins and len(_json.dumps(pins, ensure_ascii=True)) <= 1500:
+        out["pins"] = pins
+    return out
+
+
+@server.route("/api/holes/table", methods=["GET"])
+def api_holes_table():
+    """The hole sizes the dialog offers for typed holes (holes_table.py): {ok, types: {clearance:
+    [{size, d}], countersink: [{size, d, head_d, angle}], counterbore: [{size, d, head_d,
+    head_h}], insert: [{size, d, depth}], nut: [{size, d, af, h}], pilot: [{size, d}], trim:
+    [{size, d}]}, suggest: the rule for the suggested size}. Millimetres."""
+    from flask import jsonify
+    import holes_table
+    return jsonify(holes_table.api_table())
 
 
 @server.route("/api/export/part", methods=["POST"])
@@ -1111,7 +1307,18 @@ def export_part():
             depth_mm, clearance_mm, wall_mm, mirror, upside_down, preview, format: stl|step|obj,
             known_mm: {length, width, height}, axis_source: {length|width|height: view},
             ends: {slope_deg, radius_mm}, open_side: below|top (a hollow part: a cover, or a tray),
-            align: true (✨ Line up: the Side/End orientations instead of a part) }
+            align: true (✨ Line up: the Side/End orientations instead of a part),
+            fit_profile: {hole_comp_mm, shrink_xy_pct, shrink_z_pct}, features: true }
+
+    Typed holes: each view (and views.pattern) may carry hole_specs, one per hole, each null or
+    {type: plain|clearance|countersink|counterbore|insert|nut|pilot|trim, size, d_mm, depth_mm,
+    from: near|far, slot: {dir: u|v, travel_mm}, boss}, and pins [{a, b, mm, src}] (typed
+    centre-to-centre distances); round_mm / fillet_mm round a view's outside / inside corners.
+    views.pattern = {points, holes, hole_specs, pins, mm_per_px, image_height, rot, flip_h,
+    flip_v, source, target: top|side|end, dx_mm, dy_mm}: holes traced on the mating part, placed
+    on the target view (part_builder._pattern). The result's info carries features, pins and,
+    with features: true, feature_outlines; the download's X-CamScan-Info carries a compact
+    'features' list.
 
     Each outline arrives exactly as the DXF/STL exports send it and goes through the same
     pixel->mm rule (_points_mm). `source` identifies the photo an outline was traced on: a
@@ -1136,87 +1343,14 @@ def export_part():
         return "3D part building needs the manifold3d package on the server.", 500
 
     data = _json_body()
-    raw_views = data.get("views")
-    if not isinstance(raw_views, dict):
+    if not isinstance(data.get("views"), dict):
         return "No views provided", 400
-
-    def _spec(entry, what):
-        if not isinstance(entry, dict):
-            raise ValueError(f"{what} is not an object")
-        mpp = _num(entry.get("mm_per_px"), 1.0)
-        if not (mpp and mpp > 0):
-            raise ValueError(f"{what} has no usable scale")
-        ih = _num(entry.get("image_height"), 0.0) or None
-        pts = _points_mm(entry.get("points"), mpp, ih)
-        if pts is None:
-            raise ValueError(f"{what} points are not usable")
-        try:
-            rot = int(entry.get("rot") or 0) % 4
-        except (TypeError, ValueError, OverflowError):     # OverflowError: JSON Infinity
-            raise ValueError(f"{what} rotation is not a number")
-        covers = entry.get("covers") or "all"
-        if covers not in ("all", "start", "end"):
-            raise ValueError(f"{what} coverage must be all, start or end")
-        # The dialog's Match buttons and fine turn; part_builder checks their ranges.
-        scale = _num(entry.get("scale"), 1.0)
-        rot_deg = _num(entry.get("rot_deg"), 0.0)
-        # The holes traced inside the outline (cut through the part): each converted exactly
-        # as the outline is, so it keeps its place in it. A hole that is not a usable ring is
-        # dropped; the part still builds from its outline.
-        raw_holes = entry.get("holes")
-        holes = []
-        if raw_holes not in (None, ""):
-            if not isinstance(raw_holes, list):
-                raise ValueError(f"{what} holes are not a list")
-            if len(raw_holes) > MAX_PROFILE_HOLES:
-                raise ValueError(f"{what} has too many holes ({len(raw_holes)}; at most {MAX_PROFILE_HOLES})")
-            for h in raw_holes:
-                hp = _points_mm(h, mpp, ih)
-                if hp is not None:
-                    holes.append(hp)
-        return {"points": pts, "holes": holes, "rot": rot, "flip_h": bool(entry.get("flip_h")),
-                "flip_v": bool(entry.get("flip_v")), "covers": covers,
-                "scale": scale, "rot_deg": rot_deg, "keep_tilt": bool(entry.get("keep_tilt")),
-                "source": str(entry.get("source") or "")[:500]}
-
-    def _obj(value, what):
-        if value is None or value == "":
-            return None
-        if not isinstance(value, dict):
-            raise ValueError(f"{what} is not an object")
-        return value
-
     try:
-        views = {}
-        for role in ("top", "side", "end"):
-            if raw_views.get(role):
-                views[role] = _spec(raw_views[role], role)
-        cavity = None
-        if raw_views.get("cavity"):
-            c = raw_views["cavity"]
-            cavity = _spec(c, "cavity")
-            cavity["view"] = c.get("view")
-            cavity["align"] = c.get("align") or "bottom"
-            cavity["open"] = c.get("open") or "through"
-            cavity["depth_mm"] = _num(c.get("depth_mm"))
-            host = views.get(cavity["view"]) if isinstance(cavity["view"], str) else None
-            cavity["same_photo"] = bool(host and cavity["source"] and host["source"] == cavity["source"])
-        depth_mm = _num(data.get("depth_mm"))
-        clearance_mm = _num(data.get("clearance_mm"), 0.0)
-        wall_mm = _num(data.get("wall_mm"))
-        known = _obj(data.get("known_mm"), "known_mm")
-        known_mm = {k: _num(known.get(k)) for k in ("length", "width", "height")} if known else None
-        axis_src = _obj(data.get("axis_source"), "axis_source")
-        axis_source = ({str(k)[:20]: (str(v)[:20] if v else None) for k, v in axis_src.items()}
-                       if axis_src else None)
-        ends_in = _obj(data.get("ends"), "ends")
-        ends = ({"slope_deg": _num(ends_in.get("slope_deg"), 0.0),
-                 "radius_mm": _num(ends_in.get("radius_mm"), 0.0)} if ends_in else None)
-        sec_in = _obj(data.get("section"), "section")
-        section = ({"draft_deg": _num(sec_in.get("draft_deg"), 0.0),
-                    "radius_mm": _num(sec_in.get("radius_mm"), 0.0)} if sec_in else None)
+        req = _part_request(data)
     except (TypeError, ValueError, OverflowError) as e:
         return f"Invalid input: {e}", 400
+    views, depth_mm, known_mm = req["views"], req["depth_mm"], req["known_mm"]
+    axis_source, ends, section = req["axis_source"], req["ends"], req["section"]
 
     if data.get("align"):
         # ✨ Line up views: the Side/End rotation and flip that agree best with the Top.
@@ -1242,12 +1376,7 @@ def export_part():
     import json as _json
     try:
         # The preview reports what the STL download would be, as it always has.
-        res = build_part(views, depth_mm=depth_mm, cavity=cavity, clearance_mm=clearance_mm,
-                         wall_mm=wall_mm, mirror=bool(data.get("mirror")),
-                         upside_down=bool(data.get("upside_down")), preview=preview,
-                         known_mm=known_mm, axis_source=axis_source, ends=ends,
-                         for_print=preview or fmt == "stl", section=section,
-                         open_side=("top" if data.get("open_side") == "top" else "below"))
+        res = build_part(preview=preview, for_print=preview or fmt == "stl", **req)
     except PartError as e:
         detail = getattr(e, "detail", None)
         if preview:
@@ -1295,10 +1424,228 @@ def export_part():
         "X-CamScan-Kind": str(info.get("kind") or "solid"),
         "X-CamScan-Volume-MM3": f"{info.get('volume_mm3', 0):.1f}",
         # Everything the UI reports (fits, warnings, size), ASCII-safe for a header.
-        "X-CamScan-Info": _json.dumps({k: info[k] for k in ("kind", "size_mm", "fits", "warnings",
-                                                            "mirrored", "upside_down", "plate_down",
-                                                            "orientation", "deskew", "note") if k in info},
-                                      ensure_ascii=True)})
+        "X-CamScan-Info": _part_info_header(info)})
+
+
+HEADER_WARNINGS = 8           # warnings carried in X-CamScan-Info; the rest are counted
+HEADER_BUDGET = 6000          # characters: proxies with 4-8 KB header buffers pass it
+
+
+def _part_info_header(info, budget=HEADER_BUDGET):
+    """X-CamScan-Info for a part download: everything the UI reports (fits, warnings, size),
+    ASCII-safe, and bounded as a whole. The first HEADER_WARNINGS warnings go in with a
+    warnings_more count; then the features are cut down until the JSON fits `budget`. The
+    preview JSON (/api/export/part with preview) keeps the full lists."""
+    import json as _json
+    base = {k: info[k] for k in ("kind", "size_mm", "fits", "warnings", "mirrored", "upside_down",
+                                 "plate_down", "orientation", "deskew", "note", "shrink") if k in info}
+    warns = list(base.get("warnings") or [])
+    if len(warns) > HEADER_WARNINGS:
+        base["warnings"] = warns[:HEADER_WARNINGS]
+        base["warnings_more"] = len(warns) - HEADER_WARNINGS
+    if isinstance(base.get("note"), str) and len(base["note"]) > 1500:
+        base["note"] = base["note"][:1500] + "..."
+    if isinstance(base.get("fits"), list) and len(_json.dumps(base["fits"], ensure_ascii=True)) > 1500:
+        base.pop("fits")
+    hdr = ""
+    for limit in (4000, 2000, 800, 0):
+        extra = _features_header(info, limit)
+        if limit < 4000:
+            extra.pop("pins", None)
+        hdr = _json.dumps(dict(base, **extra), ensure_ascii=True)
+        if len(hdr) <= budget:
+            return hdr
+    # Still over (very long warnings): fewer of them, each cut short.
+    base["warnings"] = [str(w)[:300] for w in (base.get("warnings") or [])[:3]]
+    base["warnings_more"] = len(warns) - len(base["warnings"])
+    base.pop("deskew", None)
+    extra = _features_header(info, 0)
+    extra.pop("pins", None)
+    return _json.dumps(dict(base, **extra), ensure_ascii=True)
+
+
+# --- Fit: printer profiles, the test coupon, and fit checks before the part ------------------
+# Fit is where the time goes on a custom car part (docs/plans/finished-parts-plan.md, section 0):
+# fit_profile.py keeps each printer's hole compensation, fits and shrink, measured on a coupon;
+# fitcheck.py turns one view's holes into a 1:1 paper check or a thin hole plate.
+@server.route("/api/fit/profiles", methods=["GET", "POST"])
+@_logged("fit_profiles", req=lambda d: {"name": str(d.get("name") or "")[:40], "active": d.get("active"),
+                                        "delete": bool(d.get("delete"))})
+def api_fit_profiles():
+    """GET -> {ok, active, profiles: {name: {printer, material, hole_comp_mm, slip_mm, snug_mm,
+    press_mm, shrink_xy_pct, shrink_z_pct, bed_mm: [x, y, z], updated}}}; 'Default' always exists.
+    POST {name, profile: {...} (fields left out keep their values), active: true|false,
+    delete: true} -> the same. 400 {ok: false, error} for bad input; 422 past 20 profiles."""
+    from flask import request, jsonify
+    import fit_profile
+    if request.method == "GET":
+        st = fit_profile.load()
+        return jsonify(ok=True, active=st["active"], profiles=st["profiles"])
+    data = _json_body()
+    try:
+        st = fit_profile.save(data.get("name"), data.get("profile"), data.get("active"),
+                              delete=data.get("delete") is True)
+    except fit_profile.TooManyProfiles as e:
+        return jsonify(ok=False, error=str(e)), 422
+    except fit_profile.ProfileError as e:
+        return jsonify(ok=False, error=str(e)), 400
+    except OSError as e:
+        print(f"[Fit] could not save the profiles: {e}")
+        return jsonify(ok=False, error="Could not save the profiles on the server."), 500
+    return jsonify(ok=True, active=st["active"], profiles=st["profiles"])
+
+
+@server.route("/api/fit/coupon", methods=["POST"])
+@_logged("fit_coupon", req=lambda d: {"pin_mm": d.get("pin_mm"), "peg_mm": d.get("peg_mm")})
+def api_fit_coupon():
+    """The fit test coupon as an STL. Body {pin_mm: 3..12 (default 5), peg_mm: 3..16 (default
+    8)}. The X-CamScan-Legend header (JSON) says what the bar, the hole rows and their notches
+    are for. 400 for sizes out of range."""
+    from flask import Response
+    import json as _json
+    import fit_profile
+    from solid_export import write_binary_stl, mesh_report
+    data = _json_body()
+    try:
+        pin = _num(data.get("pin_mm"), 5.0)
+        peg = _num(data.get("peg_mm"), 8.0)
+        tris, legend = fit_profile.coupon(pin, peg)
+    except (TypeError, ValueError, OverflowError) as e:
+        return f"Invalid input: {e}", 400
+    rep = mesh_report(tris)
+    if not (rep.get("watertight") and rep.get("oriented")):
+        return "Could not build a watertight coupon.", 422
+    fd, path = tempfile.mkstemp(suffix=".stl")
+    os.close(fd)
+    try:
+        if not write_binary_stl(tris, path, "CamScan fit coupon"):
+            return "Could not write the STL", 500
+        with open(path, "rb") as f:
+            payload = f.read()
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    return Response(payload, mimetype="model/stl", headers={
+        "Content-Disposition": "attachment; filename=fit-coupon.stl",
+        "X-CamScan-Legend": _json.dumps(legend, ensure_ascii=True)})
+
+
+@server.route("/api/fitcheck", methods=["POST"])
+@_logged("fitcheck", req=lambda d: dict(_part_req(d), fitcheck=(_scalars(d.get("fitcheck"))
+                                                                if isinstance(d.get("fitcheck"), dict) else None)))
+def api_fitcheck():
+    """A fit check of one view's holes, to try against the mating part before the part is made.
+
+    Body: the /api/export/part body plus fitcheck: {view: top|side|end, kind: pdf|plate|svg,
+    paper: a4|letter, mirror: bool, plate_mm: 1.2..5 (default 2), title, job}.
+    Returns the file: a 1:1 PDF (tiled with overlap when bigger than the paper), an SVG in mm,
+    or an STL hole plate (rings round each hole joined by bars; the body's fit_profile shrink is
+    applied to it). X-CamScan-Info (JSON): {kind, view, holes, skipped, size_mm, pages, labels,
+    warnings, ...}. 400 for malformed input; 422 with a reason when the view has no holes or
+    the part cannot be built."""
+    from flask import Response
+    import json as _json
+    try:
+        from part_builder import build_part, PartError, available
+    except Exception:
+        return "3D part building unavailable", 500
+    if not available():
+        return "3D part building needs the manifold3d package on the server.", 500
+    import fitcheck
+    import fit_profile
+    data = _json_body()
+    fc = data.get("fitcheck")
+    if not isinstance(fc, dict):
+        return "Invalid input: fitcheck must be an object", 400
+    view = fc.get("view") or "top"
+    kind = fc.get("kind") or "pdf"
+    paper = fc.get("paper") or "a4"
+    if not isinstance(view, str) or view not in ("top", "side", "end"):
+        return "Invalid input: view must be top, side or end", 400
+    if not isinstance(kind, str) or kind not in ("pdf", "plate", "svg"):
+        return "Invalid input: kind must be pdf, plate or svg", 400
+    if not isinstance(paper, str) or paper not in fitcheck.PAPERS:
+        return "Invalid input: paper must be a4 or letter", 400
+    if not isinstance(fc.get("mirror", False), bool):
+        return "Invalid input: mirror must be true or false", 400
+    if not isinstance(fc.get("title") or "", str) or not isinstance(fc.get("job") or "", str):
+        return "Invalid input: title and job must be text", 400
+    try:
+        plate_mm = _num(fc.get("plate_mm"), 2.0)
+    except (TypeError, ValueError, OverflowError):
+        return "Invalid input: plate_mm must be a number", 400
+    if not (fitcheck.PLATE_RANGE[0] <= plate_mm <= fitcheck.PLATE_RANGE[1]):
+        return "Invalid input: plate_mm must be between 1.2 and 5", 400
+    if not isinstance(data.get("views"), dict):
+        return "No views provided", 400
+    try:
+        req = _part_request(data)
+    except (TypeError, ValueError, OverflowError) as e:
+        return f"Invalid input: {e}", 400
+    if view not in req["views"]:
+        return f"There is no {view.capitalize()} view to check. Trace it first.", 422
+    req["features"] = True
+    try:
+        res = build_part(preview=True, for_print=False, **req)
+    except PartError as e:
+        return Response(str(e), status=422, mimetype="text/plain")
+    except Exception as e:
+        print(f"[Fitcheck] build error: {e}")
+        return "The part could not be built for the fit check.", 500
+    try:
+        pat = fitcheck.pattern_for_view(res["info"], view)
+    except fitcheck.FitCheckError as e:
+        return Response(str(e), status=422, mimetype="text/plain")
+    title, job = str(fc.get("title") or "")[:60], str(fc.get("job") or "")[:40]
+    mirror = bool(fc.get("mirror"))
+    meta = {"kind": kind, "view": view, "skipped": pat["skipped"]}
+    try:
+        if kind == "pdf":
+            payload, m = fitcheck.pdf(pat, paper=paper, mirror=mirror, title=title, job=job)
+            mime, ext = "application/pdf", "pdf"
+        elif kind == "svg":
+            text, m = fitcheck.svg(pat, mirror=mirror, title=title, job=job)
+            payload, mime, ext = text.encode("utf-8"), "image/svg+xml", "svg"
+        else:
+            from solid_export import write_binary_stl
+            fit = req.get("fit_profile") or {}
+            shrink = None
+            if fit.get("shrink_xy_pct") or fit.get("shrink_z_pct"):
+                shrink = (1.0 + (fit.get("shrink_xy_pct") or 0.0) / 100.0,
+                          1.0 + (fit.get("shrink_z_pct") or 0.0) / 100.0)
+            _name, prof = fit_profile.active_profile()
+            tris, m = fitcheck.plate(pat, plate_mm, bed_mm=prof.get("bed_mm"), shrink=shrink)
+            fd, path = tempfile.mkstemp(suffix=".stl")
+            os.close(fd)
+            try:
+                if not write_binary_stl(tris, path, "CamScan hole plate"):
+                    return "Could not write the STL", 500
+                with open(path, "rb") as f:
+                    payload = f.read()
+            finally:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+            mime, ext = "model/stl", "stl"
+    except fitcheck.FitCheckError as e:
+        return Response(str(e), status=422, mimetype="text/plain")
+    except Exception as e:
+        print(f"[Fitcheck] {kind} error: {e}")
+        return "The fit check could not be written.", 500
+    meta.update(m)
+    meta.setdefault("warnings", [])
+    meta["warnings"] = list(meta["warnings"]) + [w for w in (res["info"].get("warnings") or [])][:6]
+    hdr = _json.dumps(meta, ensure_ascii=True)
+    if len(hdr) > 6000:
+        meta["warnings"] = meta["warnings"][:2]
+        meta.pop("labels", None)
+        hdr = _json.dumps(meta, ensure_ascii=True)
+    name = f"hole-check-{view}" + ("-mirrored" if mirror and kind != "plate" else "") + "." + ext
+    return Response(payload, mimetype=mime, headers={
+        "Content-Disposition": f"attachment; filename={name}", "X-CamScan-Info": hdr})
 
 
 @server.route("/api/plane", methods=["POST"])

@@ -707,6 +707,13 @@ window.CalibUI = (function(){
       setScaleBtn.onclick = () => { details.open = false; openScalePanel(); };
       body.appendChild(setScaleBtn);
 
+      // 🎯 Printer fit (calib.fit.js): hole compensation, shrink, bed size and the test coupon.
+      const fitBtn = document.createElement('button');
+      fitBtn.type = 'button'; fitBtn.className = 'cal-panel-btn'; fitBtn.id = 'cal-set-fit';
+      fitBtn.innerHTML = '<span>🎯</span><span>Printer fit…</span>';
+      fitBtn.onclick = () => { details.open = false; if (window.CalibFit) window.CalibFit.open(); };
+      body.appendChild(fitBtn);
+
       // Everything below is display/units chrome — collapsed by default so the setting that
       // actually drives measurements (the scale, above) isn't buried under cosmetic sliders.
       const disp = document.createElement('details');
@@ -760,6 +767,8 @@ window.CalibUI = (function(){
       pcBtn.onclick = () => { if (window.CalibCheck) window.CalibCheck.phone(); };
       diagRow.append(diagBtn, pcBtn, diagPhL);
       dispBody.appendChild(diagRow);
+      // 📋 Customer photo guide (calib.jobdone.js): the /guide page's link and Copy link.
+      if (window.CalibGuide) { const gr = window.CalibGuide.row('cal-set-guide', true); gr.style.justifyContent = 'flex-start'; dispBody.appendChild(gr); }
 
       // A fresh trace is tidied straight away (Refine); off, it is left as traced.
       const tidyLabel = document.createElement('label');

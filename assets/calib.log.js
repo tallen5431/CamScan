@@ -8,6 +8,9 @@
  * its photos, so the run can be reproduced exactly.
  *
  * Never photos (unless asked for in the download), file names or the brief's text.
+ *
+ * Every event carries job_id (the current CalibJob's id, or null). The job log adds
+ * 'job_done' and 'fit_outcome' (calib.jobdone.js); tools/job_report.py reads them back.
  */
 (function(){
   'use strict';
@@ -33,8 +36,13 @@
     return String(v).slice(0, 100);
   }
   function save(){ try{ localStorage.setItem(KEY, JSON.stringify(buf)); }catch(e){} }
+  // The job each event belongs to (CalibJob's id), so tools/job_report.py can put a job's
+  // traces, checks, 'job_done' and 'fit_outcome' together. A caller's own job_id wins.
+  function jobId(){
+    try{ var J = window.CalibJob; return (J && typeof J.id === 'function') ? (J.id() || null) : null; }catch(e){ return null; }
+  }
   function add(kind, fields){
-    var e = Object.assign({ t: new Date().toISOString(), kind: String(kind).slice(0, 40) }, small(fields || {}) || {});
+    var e = Object.assign({ t: new Date().toISOString(), kind: String(kind).slice(0, 40), job_id: jobId() }, small(fields || {}) || {});
     buf.push(e);
     if(buf.length > MAX){ var cut = buf.length - MAX; buf = buf.slice(cut); sentTo = Math.max(0, sentTo - cut); }
     save();
@@ -69,7 +77,8 @@
                    focal: o.data && o.data.camera ? o.data.camera.focal_source : null,
                    phone: (function(p){ return p ? { model: p.model || null, lens: p.lens_kind || null, f35: p.focal_35mm || null,
                                                       tilt: p.gravity_source || null, down_deg: p.level_deg, hint: p.role_hint || null,
-                                                      capture: p.capture || null, warn: (p.warnings || []).map(function(w){ return w.code; }) } : null; })(o.data && o.data.photo) });
+                                                      capture: p.capture || null, warn: (p.warnings || []).map(function(w){ return w.code; }),
+                                                      prov: p.provenance || null } : null; })(o.data && o.data.photo) });
     wrap(o, 'setManualScaleFromPixels', function(px, mm){ add('scale', { source: 'line', px: px, mm: mm, mm_per_px: mm / px }); });
     wrap(o, 'setManualRectScale', function(H, mpp, ref){ add('scale', { source: (ref && ref.kind) || 'rect', mm_per_px: mpp, tilt_deg: ref && ref.tilt_deg }); });
     wrap(o, 'clearManualScale', function(){ add('scale', { source: 'cleared' }); });

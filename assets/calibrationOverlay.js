@@ -2020,11 +2020,23 @@
               // nudge of the Detail slider after assigning it cut the view loose — it kept the
               // old copy, ignored a later scale change and said its outline was deleted.
               let oldOuter=null, oldHoles=[];
+              const oldCentres={};
+              const itemCentre=function(it){
+                if(!it) return null;
+                if(it.type==='circle' && Array.isArray(it.center)) return it.center.slice();
+                const p=Array.isArray(it.pts) ? it.pts : null;
+                if(!p || !p.length) return null;
+                let x=0, y=0; p.forEach(function(q){ x+=q[0]; y+=q[1]; });
+                return [x/p.length, y/p.length];
+              };
               if(isRetrace && Array.isArray(self._autoAddedIds) && self._autoAddedIds.length){
                 const ids=new Set(self._autoAddedIds);
                 const t=self._tracedOuter;
                 if(t && ids.has(t.id) && self.ann.items.some(a=>a.id===t.id)) oldOuter=t.id;
                 oldHoles=self._autoAddedIds.filter(id=>id!==oldOuter && self.ann.items.some(a=>a.id===id));
+                // Where each old hole was, so its id goes to the new hole on the same spot
+                // (the tracer orders holes by area: same-size holes can come back swapped).
+                oldHoles.forEach(function(id){ const it=self.ann.items.find(a=>a.id===id); oldCentres[id]=itemCentre(it); });
                 self.ann.items = self.ann.items.filter(function(a){ return !ids.has(a.id); });
               }
               // A successful trace inside an Area box has used it up: the box goes in the same
@@ -2063,7 +2075,18 @@
                   }
                 }
               });
-              if(oldHoles.length && oldHoles.length===newHoles.length) newHoles.forEach(function(h, i){ h.id=oldHoles[i]; });
+              if(oldHoles.length && oldHoles.length===newHoles.length){
+                // Closest pairs first; a hole with no centre keeps the old order.
+                const pairs=[], givenNew=new Set(), givenOld=new Set();
+                newHoles.forEach(function(h, i){
+                  const c=itemCentre(h);
+                  oldHoles.forEach(function(id){ const o=oldCentres[id]; if(c && o) pairs.push([Math.hypot(c[0]-o[0], c[1]-o[1]), i, id]); });
+                });
+                pairs.sort(function(a, b){ return a[0]-b[0]; });
+                pairs.forEach(function(q){ if(givenNew.has(q[1]) || givenOld.has(q[2])) return; newHoles[q[1]].id=q[2]; givenNew.add(q[1]); givenOld.add(q[2]); });
+                const rest=oldHoles.filter(id=>!givenOld.has(id));
+                newHoles.forEach(function(h, i){ if(!givenNew.has(i)) h.id=rest.shift(); });
+              }
               newHoles.forEach(function(h){ self._autoAddedIds.push(h.id); });
               self.ann.selectedId = newHoles.length ? newHoles[newHoles.length-1].id : outerId;
               self.setMode('select'); self.requestDraw();

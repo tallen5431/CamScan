@@ -73,8 +73,8 @@ def main():
     def slices(res):
         t = res["tris"]
         mesh = mf.Mesh(vert_properties=np.asarray(t, np.float32).reshape(-1, 3), tri_verts=np.arange(len(t) * 3, dtype=np.uint32).reshape(-1, 3))
-        mesh.merge()
-        m = mf.Manifold(mesh)
+        merged = mesh.merge()   # manifold3d 4 returns the merged copy; 3.x merged in place
+        m = mf.Manifold(merged if isinstance(merged, mf.Mesh) else mesh)
         z = t[:, :, 2]
         return m.slice(float(z.min()) + 1).area(), m.slice(float(z.max()) - 1).area()
     top_print = pb.build_part(tray, wall_mm=3, open_side="top", for_print=True)

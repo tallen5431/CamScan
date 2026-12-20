@@ -48,6 +48,7 @@ except ImportError:  # pragma: no cover - reported to the caller as "unavailable
     mf = None
 
 from solid_export import MIN_WALL_MM, _print_orientation, build_shell, manifold_tris, mesh_report, signed_area
+import hole_features as hf
 
 ROLES = ("top", "side", "end")
 # (u axis, v axis, normal axis) of each view in X=0, Y=1, Z=2.
@@ -771,18 +772,24 @@ def _view_holes(raw, role: str) -> List[np.ndarray]:
     """The holes traced inside a view's outline (a dish rack's slots, a bolt pattern), in the
     same units as its points. A hole that is not a usable ring is left out, not fatal: the
     part still builds from its outline."""
+    return [h for h in _view_hole_list(raw, role) if h is not None]
+
+
+def _view_hole_list(raw, role: str) -> List[Optional[np.ndarray]]:
+    """As _view_holes, but in the order sent, with None where a ring is not usable — so a
+    hole's index still matches its hole_specs entry and the pins that name it."""
     if raw in (None, ""):
         return []
     if not isinstance(raw, (list, tuple)):
         raise PartError(f"The {role} view's holes must be a list of outlines.")
     if len(raw) > MAX_VIEW_HOLES:
         raise PartError(f"The {role} view has too many holes ({len(raw)}; at most {MAX_VIEW_HOLES}).")
-    out = []
+    out: List[Optional[np.ndarray]] = []
     for h in raw:
         try:
             out.append(_ring(h, f"{role} view's hole"))
         except PartError:
-            continue
+            out.append(None)
     return out
 
 
@@ -796,14 +803,17 @@ def _cut_view_holes(solid, vs, size, info, notes):
     keeps its exact place inside the outline through every rescale, stretch and turn."""
     cut_by = {}
     for role, view in vs.items():
-        holes = getattr(view, "holes_raw", None) or []
+        # Placed already (and moved by any typed distances) when the hole plan ran; the holes
+        # with a size are cut as features instead (_cut_features).
+        placed = getattr(view, "holes_placed", None)
+        holes = placed if placed is not None else (getattr(view, "holes_raw", None) or [])
         if not holes:
             continue
         n_ax = AXES[role][2]
         cut, n = None, 0
         for h in holes:
             try:
-                cs = _cross_section(view.place(h))
+                cs = _cross_section(h if placed is not None else view.place(h))
             except Exception:
                 continue
             if cs.area() < 0.01:                # a speck, not a hole
@@ -832,6 +842,324 @@ def _cut_view_holes(solid, vs, size, info, notes):
                 "or into another hole. Check them in the preview; drag a dot, or delete a hole you do "
                 "not want cut.".format(pieces))
     return solid
+
+
+# --- Typed holes, hole patterns and rounded corners (hole_features.py) ------------------
+# Which face of the part each view's photo looked at, with no flips: the viewer sits on the
+# side u x v points to (top: X x Y = +Z, so above; side: X x Z = -Y; end: Y x Z = +X).
+_NEAR_IS_MAX = {"top": True, "side": False, "end": True}
+MAX_PATTERN_MOVE_MM = 10000.0
+ROUND_AREA_LIMIT = 0.08        # rounding may change a view's area by this much, no more
+
+
+def _spec_call(fn, *a):
+    try:
+        return fn(*a)
+    except hf.SpecError as e:
+        raise PartError(str(e))
+
+
+def _near_max(role: str, user_mirror: bool, open_top: bool) -> bool:
+    """True when the face the view's photo looked at is the high end of the view's normal in
+    the BUILD frame. A view flipped once (flip_h xor flip_v) was photographed from the other
+    side; an open-top tray is built upside down in Z (mirrored back at the end), so the Top's
+    near face is the low end while it is built."""
+    near = _NEAR_IS_MAX[role] != bool(user_mirror)
+    if open_top and AXES[role][2] == 2:
+        near = not near
+    return near
+
+
+def _pattern(spec, vs: Dict[str, "View"]) -> Optional[Dict[str, Any]]:
+    """The 'pattern' view: holes traced on the MATING part (the truck's step, or a rubbing of
+    its mounting face), at their own true scale, to be placed on a view of this part."""
+    if not spec:
+        return None
+    if not isinstance(spec, dict):
+        raise PartError("The hole pattern must be an object.")
+    target = spec.get("target")
+    if target not in ROLES:
+        raise PartError("Say which view the hole pattern goes on (Top, Side or End).")
+    if target not in vs:
+        raise PartError("The hole pattern goes on the {0} view, but there is no {0} view.".format(target.capitalize()))
+    _ring(spec.get("points"), "hole pattern")
+    try:
+        rot = int(spec.get("rot") or 0) % 4
+    except (TypeError, ValueError, OverflowError):
+        raise PartError("The hole pattern's turn must be a number of quarter turns.")
+    pv = View(target, spec.get("points"), rot, bool(spec.get("flip_h")), bool(spec.get("flip_v")), auto=False)
+    holes_all = _view_hole_list(spec.get("holes"), "hole pattern")
+    if not any(h is not None for h in holes_all):
+        raise PartError("The hole pattern has no holes to place.")
+    dx = _view_number(spec.get("dx_mm"), 0.0, "hole pattern's move along")
+    dy = _view_number(spec.get("dy_mm"), 0.0, "hole pattern's move across")
+    if max(abs(dx), abs(dy)) > MAX_PATTERN_MOVE_MM:
+        raise PartError("The hole pattern's move is too large.")
+    return {"target": target, "view": pv, "holes_all": holes_all, "dx": dx, "dy": dy,
+            "specs": _spec_call(hf.normalize_specs, spec.get("hole_specs"), len(holes_all), "hole pattern"),
+            "pins": _spec_call(hf.normalize_pins, spec.get("pins"), len(holes_all), "hole pattern")}
+
+
+def _round_view(view: "View", role: str, info: Dict[str, Any], notes: List[str]) -> None:
+    """Round a view's outside corners (an opening: shrink, then grow back with round joins)
+    and its inside corners (a closing: grow, then shrink), before it is extruded. Refused
+    when the outline's area changes by more than ROUND_AREA_LIMIT: past that the radius is
+    reshaping the part, not breaking its edges."""
+    r_out = float(getattr(view, "round_mm", 0.0) or 0.0)
+    r_in = float(getattr(view, "fillet_mm", 0.0) or 0.0)
+    if r_out <= 0 and r_in <= 0:
+        return
+    nm = role.capitalize()
+    cs = _cross_section(view.pts)
+    a0 = cs.area()
+    if r_out > 0:
+        q = hf.segments(r_out)
+        cs = cs.offset(-r_out, mf.JoinType.Round, 2.0, q).offset(r_out, mf.JoinType.Round, 2.0, q)
+    if r_in > 0:
+        q = hf.segments(r_in)
+        cs = cs.offset(r_in, mf.JoinType.Round, 2.0, q).offset(-r_in, mf.JoinType.Round, 2.0, q)
+    polys = [np.asarray(p, float) for p in cs.to_polygons()] if not cs.is_empty() else []
+    outers = [p for p in polys if signed_area(p) > 0]
+    if not outers:
+        raise PartError(f"Rounding the {nm} view's corners leaves nothing. Use a smaller radius.")
+    a1 = cs.area()
+    change = (a1 - a0) / a0 if a0 > 0 else 1.0
+    if abs(change) > ROUND_AREA_LIMIT:
+        raise PartError("Rounding the {} view's corners changes its area by {:.0f}% (more than {:.0f}%). "
+                        "Use a smaller radius.".format(nm, abs(change) * 100, ROUND_AREA_LIMIT * 100))
+    if len([p for p in outers if signed_area(p) > 0.01 * a0]) > 1:
+        raise PartError(f"Rounding the {nm} view's corners splits it into pieces. Use a smaller radius.")
+    view.pts = max(outers, key=signed_area)
+    info.setdefault("rounded", {})[role] = {"round_mm": r_out, "fillet_mm": r_in,
+                                            "area_change_pct": round(change * 100, 2)}
+    notes.append("Rounded the {} view's {} ({:+.1f}% area).".format(nm, " and ".join(
+        t for t in ("outside corners r {:g} mm".format(r_out) if r_out > 0 else "",
+                    "inside corners r {:g} mm".format(r_in) if r_in > 0 else "") if t), change * 100))
+
+
+def _feature_plan(vs: Dict[str, "View"], pattern, size, open_top: bool, fit, want_report: bool,
+                  info: Dict[str, Any]) -> Dict[str, Any]:
+    """Where every hole goes, in each view's placed (build) frame: traced centres moved by the
+    typed distances, typed holes resolved to their cut sizes, plain traced holes handed to
+    _cut_view_holes (view.holes_placed). Reports each hole in the PREVIEW frame of its view
+    (an open-top tray's Side/End are built upside down and shown as they sit)."""
+    comp = fit["hole_comp_mm"] if fit else 0.0
+    Z = size[2]
+
+    def shown(role, q):
+        q = np.array(q, float).reshape(-1, 2)
+        if open_top and role in ("side", "end"):
+            q[:, 1] = Z - q[:, 1]
+        return q                                  # its own inverse: build <-> shown
+
+    groups = []
+    for role, view in vs.items():
+        if not hasattr(view, "holes_all"):
+            continue
+        groups.append({"role": role, "src": "view", "name": "{} view".format(role.capitalize()),
+                       "placed": [view.place(h) if h is not None else None for h in view.holes_all],
+                       "specs": view.hole_specs, "pins": view.pins, "mirror": view.user_mirror})
+    pat_outline = None
+    if pattern:
+        t, pv = pattern["target"], pattern["view"]
+        tq = shown(t, vs[t].pts)
+        off = (tq.min(axis=0) + tq.max(axis=0)) / 2.0 - (pv.pts.min(axis=0) + pv.pts.max(axis=0)) / 2.0
+        off = off + [pattern["dx"], pattern["dy"]]
+        pat_outline = pv.pts + off
+        groups.append({"role": t, "src": "pattern", "name": "hole pattern",
+                       "placed": [shown(t, pv.place(h) + off) if h is not None else None
+                                  for h in pattern["holes_all"]],
+                       "specs": pattern["specs"], "pins": pattern["pins"],
+                       "mirror": getattr(vs[t], "user_mirror", False)})
+    feats, entries, pins_out = [], [], []
+    untyped: Dict[str, List[np.ndarray]] = {r: [] for r in vs}
+    typed = bool(pattern)
+    for g in groups:
+        role = g["role"]
+        centres, dmeas = {}, {}
+        for i, ring in enumerate(g["placed"]):
+            if ring is not None:
+                centres[i], dmeas[i] = hf.ring_measure(ring)
+        moved = {i: np.zeros(2) for i in centres}
+        if g["pins"]:
+            typed = True
+            lost = sorted({i + 1 for p in g["pins"] for i in (p["a"], p["b"]) if i not in centres})
+            if lost:
+                info["warnings"].append("The {}'s hole {} could not be read, so the distances typed to it "
+                                        "were not used.".format(g["name"], ", ".join(map(str, lost))))
+            new, reps = hf.adjust_pins(centres, g["pins"])
+            for i in centres:
+                moved[i] = new[i] - centres[i]
+            kept = any(rp.get("kept") for rp in reps)
+            if kept:
+                info["warnings"].append("The distances typed for the {} could not all be met together, so its "
+                                        "holes stay where they were traced. Check the numbers.".format(g["name"]))
+            for rp in reps:
+                pins_out.append({"role": role, "src": g["src"], "a": rp["a"], "b": rp["b"], "mm": rp["mm"],
+                                 "before_mm": round(rp["before_mm"], 3), "after_mm": round(rp["after_mm"], 3)})
+                if not kept and abs(rp["after_mm"] - rp["mm"]) > hf.PIN_WARN_MM:
+                    info["warnings"].append(
+                        "The {}'s holes {} and {} end up {} mm apart, not the {} mm typed: the typed "
+                        "distances disagree with each other. Check the numbers.".format(
+                            g["name"], rp["a"] + 1, rp["b"] + 1, _fmt1(rp["after_mm"]), _fmt1(rp["mm"])))
+            for i in sorted(moved):
+                mv = float(np.hypot(*moved[i]))
+                if mv > hf.MOVE_WARN_MM:
+                    info["warnings"].append(
+                        "The {}'s hole {} moved {} mm to meet the typed distances. Check the trace "
+                        "and the numbers.".format(g["name"], i + 1, _fmt1(mv)))
+        near_max = _near_max(role, g["mirror"], open_top)
+        for i, ring in enumerate(g["placed"]):
+            if ring is None:
+                continue
+            spec = g["specs"][i]
+            c = centres[i] + moved[i]
+            cs_ = shown(role, c[None, :])[0]
+            entry: Dict[str, Any] = {"role": role, "src": g["src"], "i": i, "u": round(float(cs_[0]), 3),
+                                     "v": round(float(cs_[1]), 3), "d_measured": round(float(dmeas[i]), 3),
+                                     "moved_mm": round(float(np.hypot(*moved[i])), 3)}
+            if spec is None:
+                untyped[role].append(ring + moved[i])
+                entry.update(d_nominal=None, d_cut=round(float(dmeas[i]), 3), type=None, size=None,
+                             label="traced hole", slot=None, depth_mm=None, **{"from": None}, boss=False)
+                if want_report:
+                    entry["ring"] = np.round(shown(role, ring + moved[i]), 3).tolist()
+            else:
+                typed = True
+                f = _spec_call(hf.resolve, spec, dmeas[i], comp)
+                f.update(role=role, src=g["src"], i=i, cu=float(c[0]), cv=float(c[1]),
+                         near_max=near_max, name=g["name"], entry=entry)
+                feats.append(f)
+                entry.update(d_nominal=round(f["d_nominal"], 3), d_cut=round(f["d_cut"], 3), type=f["type"],
+                             size=f["size"], label=f["label"], slot=f["slot"],
+                             depth_mm=(round(float(f["depth_mm"]), 3) if f["depth_mm"] else None),
+                             **{"from": f["from"]}, boss=False)
+                if f["suggested"]:
+                    entry["suggested"] = True
+            entries.append(entry)
+    for role, view in vs.items():
+        if hasattr(view, "holes_all"):
+            view.holes_placed = untyped[role]
+    if typed or want_report:
+        info["features"] = entries
+    if pins_out:
+        info["pins"] = pins_out
+    if want_report:
+        info["feature_outlines"] = {r: np.round(shown(r, v.pts), 3).tolist() for r, v in vs.items()}
+        # Views the user flipped once were photographed from the other face: the preview frame
+        # is the mirror image of what the photo saw (fitcheck draws "as seen in the photo").
+        info["view_mirror"] = {r: bool(getattr(v, "user_mirror", False)) for r, v in vs.items()}
+        if pat_outline is not None:
+            info["feature_outlines"]["pattern"] = np.round(pat_outline, 3).tolist()
+    return {"features": feats, "typed": typed}
+
+
+def _cut_features(solid, outer, plan, size, shell_wall, open_top: bool, info: Dict[str, Any],
+                  notes: List[str]):
+    """Bosses first, then the sized holes. A boss is unioned in where it lies inside the
+    part's OUTER solid (before hollowing, less the cavity), so it never sticks out of the part
+    or into the room left for what the cavity fits over; in a cover a
+    Top hole's boss is a post down to the opening, anywhere else a collar on the wall it
+    crosses. Each hole starts from the material its axis meets on its 'from' side — the deck
+    of a cover, the end of a post — not from the part's bounding box."""
+    feats = plan["features"]
+    if not feats:
+        return solid
+    wall = float(shell_wall or 0.0)
+    bosses = []
+    for f in feats:
+        axes = AXES[f["role"]]
+        span = float(size[axes[2]])
+        want = f["boss"] if f["boss"] is not None else (shell_wall is not None and f["type"] in hf.BOSS_TYPES)
+        f["boss_used"] = False
+        f["boss_wanted"] = bool(want)
+        if not want:
+            continue
+        column = f["role"] == "top" and shell_wall is not None and not open_top
+        iv = [] if column else hf.axis_intervals(solid, axes, f["cu"], f["cv"], span)
+        b = hf.boss(f, axes, f["cu"], f["cv"], wall, span, column, iv)
+        if b is None:
+            continue
+        b = b ^ outer
+        # Counted only when it adds material: one clipped away by a cavity, or lying wholly
+        # inside a solid part, is not a boss.
+        if not b.is_empty() and (b - solid).volume() > 0.01:
+            bosses.append(b)
+            f["boss_used"] = True
+    if bosses:
+        add = mf.Manifold.batch_boolean(bosses, mf.OpType.Add) if len(bosses) > 1 else bosses[0]
+        if not add.is_empty():
+            solid = solid + add
+    cuts, outside, thin = [], [], []
+    for f in feats:
+        axes = AXES[f["role"]]
+        span = float(size[axes[2]])
+        iv = hf.axis_intervals(solid, axes, f["cu"], f["cv"], span)
+        if not iv:
+            outside.append(f)
+            f["entry"]["cut"] = False
+            continue
+        lo, hi = iv[0][0], iv[-1][1]
+        from_hi = (f["from"] == "near") == f["near_max"]
+        if from_hi:
+            ff, sf, fo, so, have = hi, -1.0, lo, 1.0, iv[-1][1] - iv[-1][0]
+        else:
+            ff, sf, fo, so, have = lo, 1.0, hi, -1.0, iv[0][1] - iv[0][0]
+        if f["type"] == "nut":
+            # A nut trap is cut from the opposite face: the material there must hold it.
+            have = iv[0][1] - iv[0][0] if from_hi else iv[-1][1] - iv[-1][0]
+        if f["type"] in ("insert", "counterbore", "countersink", "nut") and hf.feature_len(f) > have - 0.4:
+            thin.append((f, have))
+        cuts.append(hf.cutter(f, axes, f["cu"], f["cv"], ff, sf, fo, so, span))
+        f["entry"]["boss"] = bool(f["boss_used"])
+    for f in outside:
+        info["warnings"].append("The {}'s hole {} ({}) is outside the part, so it was not cut.".format(
+            f["name"], f["i"] + 1, f["label"]))
+    for f, have in thin:
+        info["warnings"].append(
+            "The {}'s hole {} ({}) needs {} mm of material, and the part has {} mm there. {}".format(
+                f["name"], f["i"] + 1, f["label"], _fmt1(hf.feature_len(f) + 0.4), _fmt1(have),
+                "Make the part thicker there, or use a plain clearance hole and a loose nut."
+                if f["type"] == "nut" else "Pick a shorter insert or screw: there is no room for a boss."
+                if f.get("boss_wanted") else "Add a boss, or pick a shorter insert or screw."))
+    if not cuts:
+        return solid
+    before = solid.volume()
+    after = solid - (mf.Manifold.batch_boolean(cuts, mf.OpType.Add) if len(cuts) > 1 else cuts[0])
+    if after.is_empty() or after.volume() <= 0:
+        raise PartError("The sized holes remove the whole part. Check their sizes and places.")
+    counts: Dict[str, int] = {}
+    for f in feats:
+        if f["entry"].get("cut", True):
+            key = f["label"].split(",")[0]
+            counts[key] = counts.get(key, 0) + 1
+    n = sum(counts.values())
+    notes.append("Cut {} sized hole{}: {}.".format(n, "" if n == 1 else "s", ", ".join(
+        "{} x {}".format(c, k) if c > 1 else k for k, c in counts.items())))
+    nb = sum(1 for f in feats if f["boss_used"])
+    if nb:
+        notes.append("Added a boss round {} of them.".format(nb) if nb < n else
+                     "Added a boss round {}.".format("it" if n == 1 else "each"))
+    info["features_cut"] = n
+    if after.volume() < before - 1e-6 and len(after.decompose()) > len(solid.decompose()):
+        info["warnings"].append("The sized holes split the part into separate pieces. A hole may run "
+                                "into the outline or into another hole. Check them in the preview.")
+    return after
+
+
+def _shrink(fit, for_print: bool):
+    """(sx, sz) for the plastic's shrink, or None: applied to the printed file only."""
+    if not (fit and for_print):
+        return None
+    xy, z = fit.get("shrink_xy_pct") or 0.0, fit.get("shrink_z_pct") or 0.0
+    if not (xy or z):
+        return None
+    return 1.0 + xy / 100.0, 1.0 + z / 100.0
+
+
+def _shrink_note(fit) -> str:
+    return "Scaled {:+.2f}% across and {:+.2f}% in height for the plastic's shrink.".format(
+        fit.get("shrink_xy_pct") or 0.0, fit.get("shrink_z_pct") or 0.0)
 
 
 def _cross_section(p: np.ndarray):
@@ -975,7 +1303,8 @@ def build_part(views: Dict[str, Dict[str, Any]], depth_mm: Optional[float] = Non
                axis_source: Optional[Dict[str, str]] = None,
                ends: Optional[Dict[str, Any]] = None, for_print: bool = True,
                section: Optional[Dict[str, Any]] = None, open_side: str = "below",
-               score_only: bool = False) -> Dict[str, Any]:
+               score_only: bool = False, fit_profile: Optional[Dict[str, Any]] = None,
+               features: bool = False) -> Dict[str, Any]:
     """Build the part. Raises PartError with a user-facing reason when it cannot.
 
     views   : {"top"|"side"|"end": {"points": [[u, v], ...] in mm, "rot": quarter turns,
@@ -995,6 +1324,14 @@ def build_part(views: Dict[str, Dict[str, Any]], depth_mm: Optional[float] = Non
               top edges rounded, the long sides leaning in by the draft.
     for_print: a cover is turned plate-down, ready to print (STL). False delivers it as
               traced, Z up, for CAD; upside_down then turns it literally.
+    Each view may also carry "holes" (rings, cut straight through), "hole_specs" (one per
+    hole, None or a typed hole: see hole_features.normalize_specs), "pins" (typed
+    centre-to-centre distances), "round_mm" / "fillet_mm" (round its outside / inside
+    corners). views["pattern"] = {points, holes, hole_specs, pins, rot, flip_h, flip_v,
+    target, dx_mm, dy_mm}: holes traced on the mating part, placed on the target view.
+    fit_profile: {hole_comp_mm, shrink_xy_pct, shrink_z_pct}: hole_comp_mm widens every typed
+              hole; the shrink scales the printed file only (for_print).
+    features: also report info["feature_outlines"] (and every hole's ring in info.features).
     Returns {"tris" (absent in preview), "info", "preview"}.
     """
     if mf is None:
@@ -1003,7 +1340,7 @@ def build_part(views: Dict[str, Dict[str, Any]], depth_mm: Optional[float] = Non
     try:
         return _build_part(info, views, depth_mm, cavity, clearance_mm, wall_mm, mirror,
                            upside_down, preview, known_mm, axis_source, ends, for_print, section,
-                           open_side, score_only)
+                           open_side, score_only, fit_profile, features)
     except PartError as e:
         # What was measured goes back with a refusal too, so the dialog can show it.
         if e.info is None:
@@ -1013,8 +1350,9 @@ def build_part(views: Dict[str, Dict[str, Any]], depth_mm: Optional[float] = Non
 
 def _build_part(info, views, depth_mm, cavity, clearance_mm, wall_mm, mirror, upside_down,
                 preview, known_mm, axis_source, ends, for_print, section=None, open_side="below",
-                score_only=False) -> Dict[str, Any]:
+                score_only=False, fit_profile=None, features=False) -> Dict[str, Any]:
     notes: List[str] = []
+    fitp = _spec_call(hf.normalize_fit_profile, fit_profile)
     if open_side not in ("below", "top"):
         raise PartError("A hollow part is open underneath or on top.")
     # Open on top (a tray, a basket — a dish rack): the part is built as its mirror image in
@@ -1038,13 +1376,26 @@ def _build_part(info, views, depth_mm, cavity, clearance_mm, wall_mm, mirror, up
                         keep_tilt=bool(spec.get("keep_tilt")))
         if vs[role].tilt:
             info["deskew"].append({"view": role, "deg": round(vs[role].tilt, 2)})
-        vs[role].holes_raw = _view_holes(spec.get("holes"), role)
+        view = vs[role]
+        view.holes_all = _view_hole_list(spec.get("holes"), role)
+        view.holes_raw = [h for h in view.holes_all if h is not None]
+        nm = "{} view".format(role.capitalize())
+        view.hole_specs = _spec_call(hf.normalize_specs, spec.get("hole_specs"), len(view.holes_all), nm)
+        view.pins = _spec_call(hf.normalize_pins, spec.get("pins"), len(view.holes_all), nm)
+        # The photo's own flips (not the open-top build's): which face it looked at.
+        view.user_mirror = bool(spec.get("flip_h")) != bool(spec.get("flip_v"))
+        for key, what in (("round_mm", "outside corner radius"), ("fillet_mm", "inside corner radius")):
+            val = _view_number(spec.get(key), 0.0, f"{role} view's {what}")
+            if not (0.0 <= val <= 100.0):
+                raise PartError(f"The {role} view's {what} must be between 0 and 100 mm.")
+            setattr(view, key, val)
     # Each view's size as the builder reads it — after the deskew, before any fit — which is
     # not the photo's bounding box the dialog's rows show when a view was turned.
     info["measured_mm"] = {r: [round(float(x), 2) for x in v.extent] for r, v in vs.items()}
     tilt = {r: v.tilt for r, v in vs.items() if v.tilt}
     if not vs:
         raise PartError("Assign at least one outline to a view (Top, Side or End).")
+    pattern = _pattern((views or {}).get("pattern"), vs)
 
     # A side profile of only ONE END of a long part — the toe of a step pad, say, photographed
     # close enough to trace — covers part of the length. It sets the height and shapes that
@@ -1365,11 +1716,20 @@ def _build_part(info, views, depth_mm, cavity, clearance_mm, wall_mm, mirror, up
                      "at the height of its cut edge.".format(
                          "first" if covers == "start" else "last", vs["side"].covered))
 
+    for role in ROLES:
+        if role in vs:
+            _round_view(vs[role], role, info, notes)
+    # Where each hole goes and what it is cut as (typed holes, typed distances, the pattern).
+    plan = None if score_only else _feature_plan(vs, pattern, size, open_top, fitp, bool(features), info)
+    typed = bool(plan and plan["typed"])
+    shrink = _shrink(fitp, for_print)
+
     info["upside_down"] = bool(upside_down)
     info["for_print"] = bool(for_print)
     # Uniform wall on a Top outline alone: the existing, measured shell builder (bosses round
-    # holes and all), for the case it was built for.
-    if shell_wall is not None and not shaped:
+    # holes and all), for the case it was built for. Typed holes need the general path, where
+    # their bosses and cutters are built.
+    if shell_wall is not None and not shaped and not typed:
         top_holes = [vs["top"].place(h).tolist() for h in getattr(vs["top"], "holes_raw", [])]
         tris, sinfo = build_shell(vs["top"].pts.tolist(), top_holes, Z, shell_wall)
         if top_holes:
@@ -1399,8 +1759,14 @@ def _build_part(info, views, depth_mm, cavity, clearance_mm, wall_mm, mirror, up
         if preview:
             out["preview"] = _preview_from_tris(traced, vs, None)
         if mirror:
+            xs = np.asarray(tris, float)[:, :, 0]
+            info["mirror_u_mm"] = round(float(xs.min()) + float(xs.max()), 4)   # X -> this - X
             tris = _mirror_tris(tris)
         info["mirrored"] = bool(mirror)
+        if shrink:
+            tris = np.asarray(tris, float) * [shrink[0], shrink[0], shrink[1]]
+            info["shrink"] = {"xy_pct": fitp["shrink_xy_pct"], "z_pct": fitp["shrink_z_pct"]}
+            notes.append(_shrink_note(fitp))
         rep = mesh_report(tris)
         info["volume_mm3"] = rep["volume_mm3"]
         if notes:
@@ -1421,6 +1787,8 @@ def _build_part(info, views, depth_mm, cavity, clearance_mm, wall_mm, mirror, up
         return {"score": _coverage(solid, vs), "shape": _shape_key(solid), "info": info}
     info["kind"] = "solid"
     cav_poly = None
+    # The part before hollowing, less any cavity (below): bosses are clipped to it.
+    outer = solid
 
     if shell_wall is not None:
         solid = _hollow(solid, vs, size, shell_wall, info)
@@ -1489,6 +1857,8 @@ def _build_part(info, views, depth_mm, cavity, clearance_mm, wall_mm, mirror, up
                 raise PartError("Cavity opening must be through, min or max.")
         hole = _prism(cs, role, lo, hi)
         solid = solid - hole
+        # Bosses must not grow into the room left for the mating object.
+        outer = outer - hole
         if solid.is_empty() or solid.volume() <= 0:
             raise PartError("The cavity removes the whole part — it is bigger than the outline.")
         pieces = len(solid.decompose())
@@ -1512,6 +1882,8 @@ def _build_part(info, views, depth_mm, cavity, clearance_mm, wall_mm, mirror, up
                     f"Some of the wall is thinner than {THIN_WALL_MM} mm — too thin to print "
                     f"reliably. Reduce the clearance or check the cavity's size.")
 
+    if plan is not None:
+        solid = _cut_features(solid, outer, plan, size, shell_wall, open_top, info, notes)
     solid = _cut_view_holes(solid, vs, size, info, notes)
     if open_top:
         solid = solid.mirror([0.0, 0.0, 1.0]).translate([0.0, 0.0, Z])     # back the right way up
@@ -1556,7 +1928,13 @@ def _build_part(info, views, depth_mm, cavity, clearance_mm, wall_mm, mirror, up
         solid = solid.rotate([180.0, 0.0, 0.0]).translate([0.0, bb[1] + bb[4], bb[5]])
     if mirror:
         solid = solid.mirror([1.0, 0.0, 0.0]).translate([X, 0.0, 0.0])
+        info["mirror_u_mm"] = round(float(X), 4)                               # X -> this - X
     info["mirrored"] = bool(mirror)
+    if shrink:
+        # The printed file only: the preview and a STEP/OBJ for CAD stay at the true size.
+        solid = solid.scale([shrink[0], shrink[0], shrink[1]])
+        info["shrink"] = {"xy_pct": fitp["shrink_xy_pct"], "z_pct": fitp["shrink_z_pct"]}
+        notes.append(_shrink_note(fitp))
     info["plate_down"] = bool(is_shell and turned and not o_top)
     # The bed check comes before the orientation is put into words, so the two cannot disagree.
     flat_ok = True
@@ -1564,6 +1942,8 @@ def _build_part(info, views, depth_mm, cavity, clearance_mm, wall_mm, mirror, up
         # What a slicer's first layer gets: the part within 0.2 mm of the bed, against the deck.
         deck = abs(signed_area(vs["top"].pts)) if "top" in vs else shape.project().area()
         on_bed = solid.slice(0.2).area()
+        if shrink:
+            deck *= shrink[0] * shrink[0]
         if deck > 0:
             info["bed_contact"] = round(on_bed / deck, 3)
         if deck > 0 and on_bed < BED_CONTACT_MIN * deck:
@@ -1630,8 +2010,9 @@ def _mirror_tris(tris: np.ndarray) -> np.ndarray:
 def _preview_from_tris(tris: np.ndarray, vs: Dict[str, View], cav) -> Dict[str, Any]:
     mesh = mf.Mesh(vert_properties=np.asarray(tris, np.float32).reshape(-1, 3),
                    tri_verts=np.arange(len(tris) * 3, dtype=np.uint32).reshape(-1, 3))
-    mesh.merge()
-    man = mf.Manifold(mesh)
+    merged = mesh.merge()
+    # manifold3d 4 returns the merged copy; 3.x merged in place and returned a bool.
+    man = mf.Manifold(merged if isinstance(merged, mf.Mesh) else mesh)
     return {"views": {role: {"outline": (np.round(vs[role].pts, 3).tolist() if role in vs else None),
                              "result": _silhouette(man, role)} for role in ROLES},
             "cavity": cav, "size_mm": None, "mesh": _mesh_json(tris)}

@@ -26,7 +26,10 @@
     { label:'End',  why:'square-on to the end, ruler against the end face (width × height)' }
   ];
   var EXTRA_LABELS = ['Detail', 'Other'];
-  var ROLE_LABEL = { top:'Top', side:'Side', end:'End', cavity:'Cavity' };
+  var ROLE_LABEL = { top:'Top', side:'Side', end:'End', cavity:'Cavity', pattern:'Hole pattern' };
+  // Every role a 3D part can hold, in build order (calib.part3d.js ALL_ROLES): one list, so a
+  // role cannot be saved by one step and dropped by another.
+  var ALL_ROLES = ['top', 'side', 'end', 'cavity', 'pattern'];
 
   function apiUrl(path){
     var base='/';
@@ -215,7 +218,7 @@
   function rolesOf(key){
     if(!key || !job.part3d || !job.part3d.views) return [];
     var pv = job.part3d.views;
-    return ['top', 'side', 'end', 'cavity'].filter(function(r){ return pv[r] && pv[r].source === key; });
+    return ALL_ROLES.filter(function(r){ return pv[r] && pv[r].source === key; });
   }
   // Every key a stored entry has answered to as photoId() — see photoId() for why both exist.
   function entryKeys(v){
@@ -238,7 +241,7 @@
     return el.__bootedImg===(el.getAttribute('data-img')||el.getAttribute('data-img-fallback'));
   }
   function isDefaultLabel(l){
-    return !l || /^View \d+$/.test(l) || /^(Top|Side|End|Cavity)$/.test(l);
+    return !l || /^View \d+$/.test(l) || /^(Top|Side|End|Cavity|Hole pattern)$/.test(l);
   }
   // Store (or refresh) the photo on screen. `label` names a new entry; with none, the entry is
   // named after the 3D view it holds ("Top"), else "View N". An entry already stored keeps the
@@ -259,7 +262,7 @@
     var gone = (o.__jobRemoved && o.__jobRemoved.img === o.img) ? o.__jobRemoved : null;
     if(gone && !force) return false;
     var held=rolesOf(photoId());
-    if(label==='Cavity' && held.length && held[0]!=='cavity') label=ROLE_LABEL[held[0]];
+    if((label==='Cavity' || label==='Hole pattern') && held.length && held[0]!=='cavity' && held[0]!=='pattern') label=ROLE_LABEL[held[0]];
     var idx=currentOpenIndex();
     if(idx!=null){
       if(label && label!==job.views[idx].label && isDefaultLabel(job.views[idx].label)) job.views[idx].label=label;
@@ -288,7 +291,7 @@
     if(currentOpenIndex()==null && el && String(e.sourceId||'').indexOf('data:')===0) el.setAttribute('data-view-index', String(last));
     var keys=entryKeys(gone).concat(entryKeys(e));
     var pv=job.part3d && job.part3d.views;
-    if(pv) ['top', 'side', 'end', 'cavity'].forEach(function(r){
+    if(pv) ALL_ROLES.forEach(function(r){
       if(pv[r] && keys.indexOf(pv[r].source)>=0) delete pv[r].photo_removed;
     });
     save(); changed();
@@ -472,7 +475,7 @@
       // The photo's name and its 3D view are one word (Top / Side / End). A chip used to rename
       // the photo used as Top to "Side" while it stayed the Top view, so the panel read
       // "Side · 🧩 Top". Show the current name, and move the 3D view with a role name.
-      var oi=currentOpenIndex(), main=rolesOf(photoId()).filter(function(r){ return r!=='cavity'; });
+      var oi=currentOpenIndex(), main=rolesOf(photoId()).filter(function(r){ return r!=='cavity' && r!=='pattern'; });
       var curLabel=(oi!=null && job.views[oi]) ? job.views[oi].label : (main.length ? ROLE_LABEL[main[0]] : null);
       RECOMMENDED.concat(EXTRA_LABELS.map(function(l){return {label:l};})).forEach(function(v){
         var on=(v.label===curLabel);
@@ -599,9 +602,10 @@
     var t=document.createElement('div'); t.style.cssText='flex:1 1 220px;font-size:13.5px;';
     t.innerHTML='<b>3D part:</b> '+['top','side','end'].map(function(r){
       return '<span data-role="'+r+'" style="color:'+(pv[r]?'#7fe0b0':'#8aa0aa')+';">'+ROLE_LABEL[r]+' '+(pv[r]?'✓':'—')+'</span>';
-    }).join(' &nbsp;')+(pv.cavity ? ' &nbsp;<span data-role="cavity" style="color:#7fe0b0;">Cavity ✓</span>' : '');
+    }).join(' &nbsp;')+(pv.cavity ? ' &nbsp;<span data-role="cavity" style="color:#7fe0b0;">Cavity ✓</span>' : '')+
+      (pv.pattern ? ' &nbsp;<span data-role="pattern" style="color:#7fe0b0;">Hole pattern ✓</span>' : '');
     row.appendChild(t);
-    var n=['top','side','end','cavity'].filter(function(r){ return pv[r]; }).length;
+    var n=ALL_ROLES.filter(function(r){ return pv[r]; }).length;
     var P=window.CalibPart3D;
     if(n && P && typeof P.open==='function'){
       var b=chip('🧩 Build 3D part', function(){ closePanel(); P.open(); }, true); b.id='cal-job-build';
@@ -681,12 +685,12 @@
     var has=(p.views && Object.keys(p.views).length) || (p.opts && Object.keys(p.opts).length);
     return has ? JSON.parse(JSON.stringify({ views:p.views||{}, opts:p.opts||{} })) : null;
   }
-  // A part read back from a file: only plain objects, and only the four roles.
+  // A part read back from a file: only plain objects, and only the part's roles.
   function importPart(raw){
     var out={ views:{}, opts:{} };
     if(!raw || typeof raw!=='object' || Array.isArray(raw)) return out;
     var vs=(raw.views && typeof raw.views==='object' && !Array.isArray(raw.views)) ? raw.views : {};
-    ['top', 'side', 'end', 'cavity'].forEach(function(r){
+    ALL_ROLES.forEach(function(r){
       var v=vs[r];
       if(v && typeof v==='object' && !Array.isArray(v) && Array.isArray(v.points) && v.points.length>=3) out.views[r]=v;
     });
@@ -733,7 +737,7 @@
       changed();
       openPanel();
       var reloadable=job.views.filter(function(v){ return v.restore&&v.restore.raw; }).length;
-      var roles=['top', 'side', 'end', 'cavity'].filter(function(r){ return job.part3d.views[r]; });
+      var roles=ALL_ROLES.filter(function(r){ return job.part3d.views[r]; });
       setStatus('Loaded '+job.views.length+' view'+(job.views.length===1?'':'s')+
         (roles.length ? ' and the 3D part ('+roles.map(function(r){ return ROLE_LABEL[r]; }).join(', ')+')' : '')+'. '+
         (reloadable?('Tap “Open” on a view to edit it.'):'These views have no reloadable image data.'), !reloadable);
@@ -1023,7 +1027,7 @@
   function ensureLandingJob(){
     var host=document.querySelector('.landing-card');
     if(!host) return;
-    var roles=['top','side','end','cavity'].filter(function(r){ return job.part3d && job.part3d.views && job.part3d.views[r]; });
+    var roles=ALL_ROLES.filter(function(r){ return job.part3d && job.part3d.views && job.part3d.views[r]; });
     var n=job.views.length, sig=n+'|'+roles.join(',')+'|'+(job.brief.part||'')+'|'+(window.CalibPart3D?1:0);
     var el=host.querySelector('#cal-landing-job');
     // Above the photo drop zone, so it is read before a photo joins the part. (#uploader can
@@ -1293,6 +1297,7 @@
 
   // Minimal API so the simple-mode layer can drive submission without duplicating logic.
   window.CalibJob = {
+    id: function(){ return job && job.id ? String(job.id) : null; },   // the job log's job_id (calib.log.js)
     referenceDimensions: referenceDimensions,
     scaleWarnings: scaleWarnings,   // dimensions that two views disagree about, worst first
     part: part,                     // the 3D part being assembled from views (see calib.part3d.js)

@@ -53,7 +53,14 @@ TOP = [[60, 60], [320, 60], [320, 240], [60, 240]]
 PART = {"views": {"top": {"points": [[0, 0], [130, 0], [130, 90], [0, 90]], "mm_per_px": 0.5, "image_height": 300,
                           "source": "photo-a", "ann_id": 7, "rot": 1},
                   "end": {"points": [[0, 0], [90, 0], [90, 25], [0, 25]], "mm_per_px": 0.5, "image_height": 300,
-                          "source": "photo-b"}},
+                          "source": "photo-b"},
+                  # The mating part's mounting holes, sized: Load job used to drop this view.
+                  "pattern": {"points": [[0, 0], [80, 0], [80, 40], [0, 40]], "mm_per_px": 0.5, "image_height": 300,
+                              "source": "photo-b", "target": "top",
+                              "holes": [[[18, 20], [22, 20], [22, 24], [18, 24]], [[58, 20], [62, 20], [62, 24], [58, 24]]],
+                              "hole_ids": [11, 12],
+                              "hole_spec": {"11": {"type": "clearance", "size": "M5", "c": [20, 22]}},
+                              "pins": [{"a": "11", "b": "12", "mm": 40, "src": "calipers", "ca": [20, 22], "cb": [60, 22]}]}},
         "opts": {"wall": 3, "known": {"length": 130}}}
 
 
@@ -128,12 +135,14 @@ def main():
                 pg.click("#cal-landing-load button")
             fc.value.set_files(with_part)
             pg.wait_for_selector("#cal-job-panel", timeout=8000)
-            pg.wait_for_function("document.getElementById('cal-job-panel').innerText.includes('3D part (Top, End)')",
+            pg.wait_for_function("document.getElementById('cal-job-panel').innerText.includes('3D part (Top, End, Hole pattern)')",
                                  timeout=5000)
             got = pg.evaluate("(()=>{const p=window.CalibJob.part();return {roles:Object.keys(p.views).sort(),"
-                              "rot:p.views.top.rot, src:p.views.top.source, wall:p.opts.wall, known:p.opts.known};})()")
-            assert got == {"roles": ["end", "top"], "rot": 1, "src": "photo-a", "wall": 3,
-                           "known": {"length": 130}}, f"part not restored: {got}"
+                              "rot:p.views.top.rot, src:p.views.top.source, wall:p.opts.wall, known:p.opts.known,"
+                              "pat:p.views.pattern && [p.views.pattern.target, p.views.pattern.hole_spec['11'].size,"
+                              "p.views.pattern.pins.length]};})()")
+            assert got == {"roles": ["end", "pattern", "top"], "rot": 1, "src": "photo-a", "wall": 3,
+                           "known": {"length": 130}, "pat": ["top", "M5", 1]}, f"part not restored: {got}"
 
             # 2. Each view still finds its photo: opened, Top's photo is the one Top names, and
             #    the Build dialog shows it following its outline — not "photo removed".
@@ -155,8 +164,9 @@ def main():
                 pg.locator("#cal-job-panel").get_by_role("button", name="💾 Save job").click()
             saved = json.load(open(dl.value.path()))
             sp = saved.get("part3d") or {}
-            assert sorted(sp.get("views", {})) == ["end", "top"] and sp.get("opts", {}).get("wall") == 3, \
+            assert sorted(sp.get("views", {})) == ["end", "pattern", "top"] and sp.get("opts", {}).get("wall") == 3, \
                 f"saved part3d: {str(sp)[:200]}"
+            assert sp["views"]["pattern"]["hole_spec"]["11"]["size"] == "M5", sp["views"]["pattern"]
             assert sp["views"]["top"]["source"] == "photo-a" and sp["views"]["top"].get("rot") == 1, sp["views"]["top"]
             assert [v.get("photoKey") for v in saved["views"]] == ["photo-a", "photo-b"], \
                 [v.get("photoKey") for v in saved["views"]]
@@ -169,7 +179,7 @@ def main():
 
             assert not errors, f"page errors: {errors}"
             browser.close()
-        print("E2E_RESULT: PASS (job file restores the 3D part (views, alignment, settings); the loaded Top still "
+        print("E2E_RESULT: PASS (job file restores the 3D part (views, alignment, settings, the sized hole pattern); the loaded Top still "
               "finds its photo; Save job writes the part and each photo's key back; a legacy job loads with no part)")
         return 0
     except AssertionError as e:
