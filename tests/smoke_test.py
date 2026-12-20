@@ -1737,8 +1737,10 @@ def main():
             flat = np.ptp(z, axis=1) == 0
             def _area3(sel):
                 tt = tris[sel]
-                return 0.5 * float(np.abs(np.cross(tt[:, 1, :2] - tt[:, 0, :2],
-                                                   tt[:, 2, :2] - tt[:, 0, :2])).sum())
+                u = tt[:, 1, :2] - tt[:, 0, :2]
+                w = tt[:, 2, :2] - tt[:, 0, :2]
+                # 2-D cross product by hand: numpy 2 refuses np.cross on 2-vectors
+                return 0.5 * float(np.abs(u[:, 0] * w[:, 1] - u[:, 1] * w[:, 0]).sum())
             on_bed = _area3(flat & (z[:, 0] == 0))
             plate = abs(_sa(np.asarray(o, float))) - sum(abs(_sa(np.asarray(h, float))) for h in hs)
             if abs(on_bed - plate) > 1e-6 * plate:
