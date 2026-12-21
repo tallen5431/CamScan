@@ -79,6 +79,7 @@
   // One photo -> a stored view: calibrated at full size (marker detection wants every
   // pixel, and the EXIF lens), kept at 1600 px on its long side like any stored view, with
   // the calibration scaled to match (the overlay's own _scaleCalib).
+  var STORE_PX = 1600;
   function makeRecord(file, o){
     var units = (o && o.opts && o.opts.units) || 'mm';
     return readDataURL(file).then(function(durl){
@@ -89,7 +90,7 @@
           if(!j || !j.ok) throw new Error((j && j.error) || 'could not be processed');
           return loadImage(durl).then(function(im){
             var W = im.naturalWidth, H = im.naturalHeight;
-            var s = Math.min(1, 1600 / Math.max(W, H));
+            var s = Math.min(1, STORE_PX / Math.max(W, H));
             var cw = Math.max(1, Math.round(W * s)), ch = Math.max(1, Math.round(H * s));
             var cnv = document.createElement('canvas'); cnv.width = cw; cnv.height = ch;
             cnv.getContext('2d').drawImage(im, 0, 0, cw, ch);
@@ -101,6 +102,9 @@
             calib = (o && o._scaleCalib) ? o._scaleCalib(calib, s) : calib;
             var markers = (calib.markers || []).length, usable = markers > 0 && calib.calibration_usable !== false;
             return {
+              // Kept smaller than the file: the job list says so on this photo, for as long as it
+              // is in the job (the batch toast said it in jargon and was gone in seconds).
+              reduced_from: s < 1 ? [W, H] : undefined,
               label: '', image: raw, measurements: [], units: units, capturedAt: new Date().toISOString(),
               sourceId: 'batch-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8),
               scale: { calibrated: usable, mm_per_px: usable ? (calib.mm_per_px || 0) : 0, unit: units,
@@ -141,7 +145,10 @@
           busy = false;
           var msg = added + ' more photo' + (added === 1 ? '' : 's') + ' added to the part' +
                     (failed.length ? '; not added: ' + failed.join(', ') : '') +
-                    '. Switch photos with Sides at the top, or the photo list.';
+                    '. Switch photos with Sides at the top, or the photo list.' +
+                    // They are kept smaller than the photo on screen (the same size the trace
+                    // works at); said, so a fine hole pattern is opened on its own instead.
+                    (added ? ' Photos bigger than ' + STORE_PX + ' px are kept smaller; the photo list marks them.' : '');
           var acts = (J && J.open) ? [{ label: '🗂 Photos', fn: function(){ J.open(); } }] : [];
           // Several photos of one part: the guided build turns them into the part, one card.
           if(added && window.CalibGuided) acts.unshift({ label: '🪄 Make the part', fn: function(){ window.CalibGuided.start(); } });

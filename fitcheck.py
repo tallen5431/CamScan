@@ -14,9 +14,16 @@ the time and postage:
                                        tiled with 10 mm overlap, registration marks, page
                                        labels (A1, A2, B1 ...) and a small page map.
     svg(pattern, mirror, ...)          the same drawing on one sheet, in millimetres.
-    plate(pattern, plate_mm)           an STL hole plate: a ring round each hole (8 mm over
+    plate(pattern, plate_mm, mirror, numbers)
+                                       an STL hole plate: a ring round each hole (8 mm over
                                        the hole) joined by 6 mm bars along a minimum spanning
-                                       tree, with an arrow tab on hole 1 pointing along +u.
+                                       tree, with an arrow tab on hole 1 pointing along +u
+                                       (its one barb on its left, so the arrow reads wrong way
+                                       round when the plate is face down), and each hole's
+                                       number raised on a tab beside its ring. Mirrored like
+                                       the PDF: the unmirrored plate, numbers up, is the face
+                                       the photo saw; mirror=True is the plate for the back
+                                       face.
 
 pattern_for_view(info, view) picks the holes out of part_builder's feature report
 (info.features, info.feature_outlines: build_part(..., features=True)). Coordinates are the
@@ -104,7 +111,12 @@ def pattern_for_view(info: Dict[str, Any], view: str) -> Dict[str, Any]:
             text = "{} (cut {})".format(label, _mm(d))
         else:
             text = label
-        holes.append({"n": len(holes) + 1, "u": u, "v": v, "d": d, "label": label, "size_text": text,
+        # A hole-pattern hole keeps the P number the Build dialog shows it by (P1, P2…): the
+        # sheet printed them as 5-9 after the view's own holes, which matched nothing on screen.
+        src_i = f.get("i")
+        n = ("P{}".format(int(src_i) + 1) if f.get("src") == "pattern" and isinstance(src_i, int) and src_i >= 0
+             else len([h for h in holes if h.get("src") != "pattern"]) + 1)
+        holes.append({"n": n, "u": u, "v": v, "d": d, "label": label, "size_text": text,
                       "slot": slot, "ring": ring, "src": f.get("src"), "i": f.get("i"),
                       "type": f.get("type"), "size": f.get("size")})
     name = view.capitalize()
@@ -125,7 +137,8 @@ def pattern_for_view(info: Dict[str, Any], view: str) -> Dict[str, Any]:
 
 def _side_text(pat: Dict[str, Any], mirror: bool) -> str:
     """Which face the sheet shows, in words."""
-    side = "Mirrored: hold it against the back face." if mirror else "As seen in the photo."
+    side = ("Mirrored: hold it against the back face." if mirror
+            else "Shown the way the camera saw it (top face up).")
     if pat.get("twin"):
         side = "The mirrored part. " + side
     return side
@@ -618,17 +631,98 @@ def _stadium(cx, cy, eu, ev) -> np.ndarray:
     return np.asarray(_stadium_pts(cx, cy, eu, ev, n=n), float)
 
 
+# Raised hole numbers on the plate. A customer holding a 700 mm plate against the truck's
+# step has to say "hole 3 is 2 mm off", and the paper's numbers are not on the plate. Seven-
+# segment digits from straight strokes print cleanly at a 0.4 mm nozzle: each stroke is two
+# extrusion widths, the gaps inside an 8 are 1.3 mm or more, and they stand 0.6 mm (three 0.2 mm
+# layers) proud of the plate's top face, so they read only from the face that is up.
+DIGIT_H = 5.0
+DIGIT_W = 3.2
+DIGIT_STROKE = 0.8
+DIGIT_GAP = 1.2
+DIGIT_RAISE = 0.6
+TAB_MARGIN = 1.0               # tab edge to the digits
+TAB_OVERLAP = 0.8              # the tab runs this far into its ring, so it is one piece with it
+DIGIT_SUPPORT = 0.4            # digits stay this far inside the plate's edge (no overhang)
+_SEGMENTS = {"0": "abcdef", "1": "bc", "2": "abged", "3": "abgcd", "4": "fgbc", "5": "afgcd",
+             "6": "afgedc", "7": "abc", "8": "abcdefg", "9": "abcdfg", "P": "abefg"}
+_TAB_DIRS = [(1.0, 1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 1.0), (-1.0, 0.0), (1.0, -1.0), (0.0, -1.0),
+             (-1.0, -1.0)]
+FACE_UP = ("Right face up: the numbers read the right way round, and the arrow's one side "
+           "spike is on its left as you look the way the arrow points.")
+
+
+def _char_w(ch: str) -> float:
+    # A seven-segment 1 is one stroke: drawn in a full cell, "11" read as "1 1".
+    return DIGIT_STROKE if ch == "1" else DIGIT_W
+
+
+def _digit_strokes(text: str, x0: float, y0: float) -> List[np.ndarray]:
+    """Rectangles (as point rings) for `text` in seven-segment digits, its bottom-left at
+    (x0, y0). Each stroke runs half a stroke past its end points, so strokes meet solidly."""
+    s = DIGIT_STROKE
+    out = []
+    ox = x0
+    for ch in text:
+        if ch == "1":
+            xc = ox + s / 2.0
+            out.append(np.array([[xc - s / 2.0, y0], [xc + s / 2.0, y0], [xc + s / 2.0, y0 + DIGIT_H],
+                                 [xc - s / 2.0, y0 + DIGIT_H]], float))
+            ox += _char_w(ch) + DIGIT_GAP
+            continue
+        xa, xb = ox + s / 2.0, ox + DIGIT_W - s / 2.0
+        ox += _char_w(ch) + DIGIT_GAP
+        ya, ym, yb = y0 + s / 2.0, y0 + DIGIT_H / 2.0, y0 + DIGIT_H - s / 2.0
+        seg = {"a": ((xa, yb), (xb, yb)), "b": ((xb, ym), (xb, yb)), "c": ((xb, ya), (xb, ym)),
+               "d": ((xa, ya), (xb, ya)), "e": ((xa, ya), (xa, ym)), "f": ((xa, ym), (xa, yb)),
+               "g": ((xa, ym), (xb, ym))}
+        for name in _SEGMENTS.get(ch, ""):
+            (px, py), (qx, qy) = seg[name]
+            lo_x, hi_x = min(px, qx) - s / 2.0, max(px, qx) + s / 2.0
+            lo_y, hi_y = min(py, qy) - s / 2.0, max(py, qy) + s / 2.0
+            out.append(np.array([[lo_x, lo_y], [hi_x, lo_y], [hi_x, hi_y], [lo_x, hi_y]], float))
+    return out
+
+
+def _text_size(text: str) -> Tuple[float, float]:
+    n = len(text)
+    return sum(_char_w(ch) for ch in text) + max(0, n - 1) * DIGIT_GAP, DIGIT_H
+
+
+def _rect_gap(a, b) -> float:
+    """Clear distance between two axis-aligned boxes (cx, cy, half w, half h); negative when
+    they overlap (by the smaller overlap)."""
+    dx = abs(a[0] - b[0]) - (a[2] + b[2])
+    dy = abs(a[1] - b[1]) - (a[3] + b[3])
+    if dx < 0 and dy < 0:
+        return max(dx, dy)
+    return float(math.hypot(max(dx, 0.0), max(dy, 0.0)))
+
+
 def plate(pat: Dict[str, Any], plate_mm: float = 2.0, bed_mm: Optional[Sequence[float]] = None,
-          shrink: Optional[Tuple[float, float]] = None) -> Tuple[np.ndarray, Dict[str, Any]]:
-    """(triangles, meta {size_mm, holes, bars, warnings}) of the hole plate, in the view's
-    (u, v) with z 0..plate_mm. shrink = (xy factor, z factor) scales the printed file."""
+          shrink: Optional[Tuple[float, float]] = None, mirror: bool = False, numbers: bool = True,
+          bed_chamfer_mm: float = 0.0) -> Tuple[np.ndarray, Dict[str, Any]]:
+    """(triangles, meta {size_mm, holes, bars, warnings, mirror, numbers, ...}) of the hole
+    plate, in the drawing's (x, y) — the view's (u, v), x = -u when mirrored as the PDF is —
+    with z 0..plate_mm (the numbers stand DIGIT_RAISE above that). shrink = (xy factor, z
+    factor) scales the printed file; bed_chamfer_mm chamfers its bottom edges and holes as the
+    part's STL is (solid_export.bed_chamfer), so the plate checks the holes the part will have."""
     import manifold3d as mf
-    from solid_export import manifold_tris, mesh_report
+    from solid_export import bed_chamfer, bed_chamfer_plan, manifold_tris, mesh_report
 
     t = float(plate_mm)
     if not (PLATE_RANGE[0] <= t <= PLATE_RANGE[1]):
         raise ValueError("plate_mm must be between 1.2 and 5")
-    holes = pat["holes"]
+    # Mirrored as the PDF is (see pattern_for_view): flipped once more for a view photographed
+    # from the other face, so the plate laid numbers-up on the face is always that face.
+    flip = bool(mirror) != bool(pat.get("photo_mirror"))
+    sx = -1.0 if flip else 1.0
+    holes = []
+    for h in pat["holes"]:
+        hh = dict(h, u=sx * float(h["u"]))
+        if h.get("ring") is not None:
+            hh["ring"] = np.asarray(h["ring"], float) * [sx, 1.0]
+        holes.append(hh)
 
     def cs(p):
         p = np.asarray(p, float)
@@ -665,23 +759,64 @@ def plate(pat: Dict[str, Any], plate_mm: float = 2.0, bed_mm: Optional[Sequence[
         dvec = (q - p) / L
         nrm = np.array([-dvec[1], dvec[0]]) * (BAR_W / 2.0)
         bars.append(cs([p - nrm, q - nrm, q + nrm, p + nrm]))
-    # The arrow tab on hole 1, pointing along +u, on whichever side (+v or -v) is clearer.
+    # The arrow tab on hole 1, pointing along the view's +u (-x on a mirrored plate), on whichever
+    # side (+v or -v) is clearer. It has one barb, on its left as you look along it: a plate
+    # turned face down shows it on the right. A mirrored plate's arrow is the same tab turned
+    # half round (a turn, not a flip), so the rule holds for both.
     h1 = holes[0]
     best = None
     for s in (1.0, -1.0):
-        ay = h1["v"] + s * (reach[0] + 2.5)
+        # The barb points +y (-y once turned half round): when that is towards the hole, the
+        # arrow stands off further, or the ring would swallow the barb and with it the tell.
+        ay = h1["v"] + s * (reach[0] + 2.5 + (5.0 if s * sx < 0 else 0.0))
         clear = min([float(np.hypot(h["u"] - h1["u"], h["v"] - ay)) - _slot_len(h)[1] / 2.0
                      for h in holes[1:]] or [1e9])
         if best is None or clear > best[0]:
             best = (clear, s, ay)
     _, s, ay = best
     ax = h1["u"]
-    arrow = cs([[ax - 5, ay - 1.5], [ax + 2, ay - 1.5], [ax + 2, ay - 3.5], [ax + 8, ay],
-                [ax + 2, ay + 3.5], [ax + 2, ay + 1.5], [ax - 5, ay + 1.5]])
+
+    def turn(pts):
+        return [[ax + sx * (x - ax), ay + sx * (y - ay)] for x, y in pts]
+    arrow = cs(turn([[ax - 5, ay - 1.5], [ax + 8, ay - 1.5], [ax + 2, ay + 3.5], [ax + 2, ay + 1.5],
+                     [ax - 5, ay + 1.5]]))
     # The neck fills the whole shaft width down to the hole's centre, so no pocket is left
     # between the shaft, the head and the ring.
-    neck = cs([[ax - 5, h1["v"]], [ax + 2, h1["v"]], [ax + 2, ay], [ax - 5, ay]])
-    body = mf.CrossSection.batch_boolean(rings + bars + [arrow, neck], mf.OpType.Add)
+    nx0, nx1 = sorted((ax + sx * -5.0, ax + sx * 2.0))
+    neck = cs([[nx0, h1["v"]], [nx1, h1["v"]], [nx1, ay], [nx0, ay]])
+    # Each hole's number on a tab beside its ring, on the side clearest of the other holes, of
+    # the tabs placed already and of the arrow; the tab is part of the plate, the digits sit on it.
+    tabs, labels = [], []
+    if numbers:
+        occupied = [((ax + sx * 1.5), (min(h1["v"], ay - 3.5) + max(h1["v"], ay + 3.5)) / 2.0, 6.5,
+                     (max(h1["v"], ay + 3.5) - min(h1["v"], ay - 3.5)) / 2.0)]
+        ring_pts = []
+        for rg in rings:
+            pp = [np.asarray(p, float) for p in rg.to_polygons()]
+            ring_pts.append(np.concatenate(pp) if pp else np.zeros((1, 2)))
+        for k, h in enumerate(holes):
+            text = str(h.get("n") or k + 1)
+            tw, th = _text_size(text)
+            hw, hh = tw / 2.0 + TAB_MARGIN, th / 2.0 + TAB_MARGIN
+            c = np.array([h["u"], h["v"]], float)
+            best = None
+            for dx, dy in _TAB_DIRS:
+                dvec = np.array([dx, dy]) / math.hypot(dx, dy)
+                reach = float(((ring_pts[k] - c) @ dvec).max())
+                pc = c + dvec * (reach + abs(dvec[0]) * hw + abs(dvec[1]) * hh - TAB_OVERLAP)
+                box = (pc[0], pc[1], hw, hh)
+                gap = min([_rect_gap(box, (o["u"], o["v"], _slot_len(o)[0] / 2.0, _slot_len(o)[1] / 2.0))
+                           for j, o in enumerate(holes) if j != k] + [_rect_gap(box, b) for b in occupied]
+                          + [1e9])
+                score = min(gap, 6.0)                 # past 6 mm clear, the first direction wins
+                if best is None or score > best[0] + 1e-9:
+                    best = (score, box)
+            gap, box = best
+            occupied.append(box)
+            tabs.append(cs([[box[0] - box[2], box[1] - box[3]], [box[0] + box[2], box[1] - box[3]],
+                            [box[0] + box[2], box[1] + box[3]], [box[0] - box[2], box[1] + box[3]]]))
+            labels.append({"n": text, "x0": box[0] - tw / 2.0, "y0": box[1] - th / 2.0, "clear": gap})
+    body = mf.CrossSection.batch_boolean(rings + bars + [arrow, neck] + tabs, mf.OpType.Add)
     # Fill any pocket the rings, bars and arrow close off between them: the plate's only holes
     # are the ones being checked.
     outer = []
@@ -700,6 +835,28 @@ def plate(pat: Dict[str, Any], plate_mm: float = 2.0, bed_mm: Optional[Sequence[
     if pieces > 1:
         warnings.append("The plate comes out in {} pieces: a hole cuts through a bar. Print them "
                         "and lay them out by the numbers on the paper check.".format(pieces))
+    if labels:
+        strokes = []
+        for lab in labels:
+            strokes += [cs(r) for r in _digit_strokes(lab["n"], lab["x0"], lab["y0"])]
+        digits = mf.CrossSection.batch_boolean(strokes, mf.OpType.Add)
+        # Only where the plate is under them: a number crowded onto a neighbour's hole loses
+        # the strokes over it rather than printing them in the air.
+        digits = digits ^ body.offset(-DIGIT_SUPPORT, mf.JoinType.Miter)
+        if not digits.is_empty():
+            solid = solid + digits.extrude(DIGIT_RAISE + 0.01).translate([0.0, 0.0, t - 0.01])
+        crowded = [lab["n"] for lab in labels if lab["clear"] < 0]
+        if crowded:
+            warnings.append("Hole {}'s number is crowded onto another hole; read it off the paper check."
+                            .format(", ".join(crowded)))
+    chamfer = 0.0
+    if bed_chamfer_mm and bed_chamfer_mm > 0:
+        # No more than half the plate, so the chamfer never reaches the numbers on top.
+        chamfer, cw = bed_chamfer_plan(solid, min(float(bed_chamfer_mm), t / 2.0))
+        if cw:
+            warnings.append(cw)
+        if chamfer > 0:
+            solid = bed_chamfer(solid, chamfer)
     tris = manifold_tris(solid)
     if shrink:
         tris = np.asarray(tris, float) * [shrink[0], shrink[0], shrink[1]]
@@ -715,6 +872,10 @@ def plate(pat: Dict[str, Any], plate_mm: float = 2.0, bed_mm: Optional[Sequence[
                             "the paper check, or print it in parts.".format(
                                 _mm(size[0]), _mm(size[1]), _mm(bx), _mm(by)))
     meta = {"size_mm": [round(x, 2) for x in size], "holes": len(holes), "bars": len(bars),
-            "pieces": pieces, "arrow_side": "+v" if s > 0 else "-v", "warnings": warnings,
-            "triangles": rep["triangles"], "volume_mm3": round(rep["volume_mm3"], 1)}
+            "pieces": pieces, "arrow_side": "+v" if s > 0 else "-v", "arrow_x": int(sx), "warnings": warnings,
+            "triangles": rep["triangles"], "volume_mm3": round(rep["volume_mm3"], 1),
+            "mirror": bool(mirror), "photo_mirror": bool(pat.get("photo_mirror")),
+            "twin": bool(pat.get("twin")), "plate_mm": t, "numbers": bool(labels),
+            "number_h_mm": DIGIT_H if labels else None, "number_raise_mm": DIGIT_RAISE if labels else None,
+            "face_up": FACE_UP, "side": _side_text(pat, mirror), "bed_chamfer_mm": chamfer}
     return tris, meta

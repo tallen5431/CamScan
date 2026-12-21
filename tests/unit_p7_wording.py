@@ -31,7 +31,7 @@ def main():
         "coach step 3 (Build)": "then <b>Build 3D part</b>",
         "chooser ruler option": "Ruler or tape on the part",
         "chooser ruler hint": "Tap two numbered marks along its middle",
-        "raised face: negative note": "negative value means the outline is below the",
+        "raised face: negative note": "− below. Example: ruler on top of a cover",
         "Square up subtitle": "Correct camera tilt using the ruler (or the part\\'s sides)",
         "Extrude button": "'⇥ Extrude'",
         "Extrude prompt": "How thick is the part, straight through this outline?",
@@ -39,8 +39,8 @@ def main():
         "chip: ruler": "text = 'ruler';",
         "chip: ruler squared": "text = 'ruler ✓ squared';",
         "chip: rectangle": "text = 'rectangle';",
-        "Add photo button": "'📷', 'Add photo'",
-        "Add photo toast": "This photo was saved to the part as",
+        "Add photo button": "'＋', 'Add photo'",
+        "Add photo toast": "Kept this photo as",
         "More menu": "cal-ctx-more",
     }
     for name, s in present.items():

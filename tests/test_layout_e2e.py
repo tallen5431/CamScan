@@ -151,7 +151,7 @@ def check_new_keeps_photo(browser, errors, dialogs):
     with pg.expect_navigation(timeout=20000):
         btn.click()
         if pre == 0:
-            pg.wait_for_function("document.body.innerText.includes('saved to the part as \"Top\"')", timeout=5000)
+            pg.wait_for_function("document.body.innerText.includes('Kept this photo as \"Top\"')", timeout=5000)
     pg.wait_for_function("window.CalibJob && window.CalibJob.ready", timeout=15000)
     pg.evaluate("window.CalibJob.ready")
     n = pg.evaluate("window.CalibJob.count()")
@@ -183,7 +183,7 @@ def check_add_photo_keeps_label(browser, errors, dialogs):
     pg.wait_for_timeout(20)
     with pg.expect_navigation(timeout=20000):
         pg.locator("#cal-tb-new").click()
-        pg.wait_for_function("document.body.innerText.includes('saved to the part as \"Front\"')", timeout=5000)
+        pg.wait_for_function("document.body.innerText.includes('Kept this photo as \"Front\"')", timeout=5000)
     pg.wait_for_function("window.CalibJob && window.CalibJob.ready", timeout=15000)
     pg.evaluate("window.CalibJob.ready")
     after = pg.evaluate(STORED_VIEWS)
@@ -208,11 +208,15 @@ def check_desktop(browser, errors, dialogs):
     assert "Ruler or tape on the part" in first, f"chooser does not lead with the ruler: {first!r}"
     sizes = pg.evaluate(f"""[...document.querySelectorAll('{CHOOSER} button')]
         .map(b=>({{t:b.innerText.trim().slice(0,24), h:b.getBoundingClientRect().height}}))""")
-    small = [s for s in sizes if s["h"] < 44 - 0.5]
+    # Buttons in the folded face-height box (closed until there is an outline) are not drawn.
+    small = [s for s in sizes if 0 < s["h"] < 44 - 0.5]
     assert not small, f"chooser buttons under 44 px: {small}"
     txt = pg.inner_text(CHOOSER)
     assert "card" not in txt.lower(), f"chooser still says card: {txt!r}"
-    assert "below the" in txt and "reference" in txt, "raised-face box lacks the negative-value note"
+    # The face-height box is folded (hidden until there is an outline), so read its text as written.
+    allt = pg.evaluate(f"document.querySelector('{CHOOSER}').textContent")
+    assert "card" not in allt.lower(), "the face-height box still says card"
+    assert "below the" in allt and "reference" in allt, "raised-face box lacks the negative-value note"
     ctx.close()
     return len(sizes)
 
@@ -261,6 +265,17 @@ def check_phone(browser, errors, dialogs):
     assert top["spread"] <= 4 and top["h"] < 72, f"top bar wrapped: {top}"
     assert top["right"] <= 390 + 0.5 and top["sw"] <= 390, f"top bar runs off the screen: {top}"
     assert top["primary"], "Build 3D part chip is not the accented primary"
+    # Squared up: the chip reads "ruler ✓ squared" beside 🧩, which made the grid column grow to
+    # its min-content width (~448 px) and the whole page scroll sideways on a 390 px phone.
+    pg.evaluate(f"(()=>{{const o={OV};o.setManualRectScale([[1,0,0],[0,1,0],[0,0,1]],0.5,{{kind:'squared',reference:'ruler'}},360);"
+                "o.requestDraw();})()")
+    pg.wait_for_function("(()=>{const t=document.querySelector('#cal-tb-scale .cal-icon-text');return t&&/squared/.test(t.textContent);})()",
+                         timeout=5000)
+    sw = pg.evaluate("({sw:document.scrollingElement.scrollWidth, w:innerWidth,"
+                     " zoom:Math.max(...[...document.querySelectorAll('.cal-zoom button')].map(b=>b.getBoundingClientRect().right))})")
+    assert sw["sw"] <= sw["w"], f"the page scrolls sideways at 390 px once squared up: {sw}"
+    assert sw["zoom"] <= sw["w"] + 0.5, f"zoom buttons off the screen at 390 px: {sw}"
+    print(f"[PASS] phone 390 px, squared up — no sideways scroll ({sw['sw']} <= {sw['w']}), zoom buttons on screen")
     ctx.close()
     return bar["h"], top["h"]
 

@@ -102,6 +102,23 @@ window.CalibViewport = (function(){
         // center
         this.panX = (canvas.width  - this._imgW * this.k) * 0.5;
         this.panY = (availH - this._imgH * this.k) * 0.5;
+        // Phone, photo fitted by its width with height to spare: sit it near the top instead
+        // of centring it. Centred, it moved every time the space below changed: at 390x844 its
+        // top edge went from 59 to 109 to 136 CSS px as the context bar, the status line and
+        // the guided card came and went, a growing black band under the top bar. The photos
+        // strip (fixed, over the canvas) is cleared so it does not cover the photo's top.
+        if ((this._cw || 0) <= 600 && kx <= ky){
+          let top = 8;
+          try{
+            const sw = document.getElementById('cal-side-switcher');
+            if (sw && getComputedStyle(sw).display !== 'none'){
+              const a = sw.getBoundingClientRect(), c = canvas.getBoundingClientRect();
+              if (a.height > 0 && a.bottom > c.top && a.top < c.top + 80) top = Math.max(top, a.bottom - c.top + 6);
+            }
+          }catch(e){}
+          const f = canvas.height / Math.max(1, this._ch || canvas.height);
+          this.panY = Math.min(this.panY, top * f);
+        }
       },
       // Fit so image height matches canvas height (may crop left/right)
       fitHeight(canvasEl, img){

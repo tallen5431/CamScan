@@ -191,8 +191,96 @@ def _pattern_verified(outer_rect, inner_rects) -> bool:
         # ...and a pad is a fraction of it, never a comparable slab.
         if (iw * ih) > 0.25 * outer_area:
             return False
+        # ...nor a speck. A pad is 26.7% of the edge, about 7% of the square's area (and
+        # stays near that under tilt). On a customer's paper rubbing four of the five dark
+        # 8.4 mm holes (0.04% of a 2150 x 1252 px "outer" — the rubbed area) passed as pads,
+        # one per quadrant, and a hole then calibrated the photo at 2.00 mm/px, 5.3x wrong.
+        if (iw * ih) < PAD_MIN_AREA_FRAC * outer_area:
+            return False
         quadrants.add((icx >= ocx, icy >= ocy))
     return len(quadrants) == 4      # one pad per quadrant — a real 2x2 layout
+
+
+# A pad's area as a fraction of the outer square's, below which it is not the marker's pad
+# (the real one is ~7%; see _pattern_verified).
+PAD_MIN_AREA_FRAC: float = 0.015
+# A detected marker smaller than this fraction of the photo's long side is not trusted
+# without the user saying so: at 1.5% of a 2400 px photo (36 px) a dark hole, a screw head
+# or a sticker is as likely as the card, and a wrong guess there scales everything by 5x.
+SMALL_MARKER_FRAC: float = 0.015
+# Circularity (4*pi*A/P^2) of a filled square is pi/4 = 0.785 and of a disc 1.0. Above this
+# the "square" is round: the rubbing's dark 8.4 mm hole refined to a 30 px "marker".
+ROUND_CIRCULARITY: float = 0.85
+
+
+def _marker_shape(img_bgr: np.ndarray, quad) -> Dict[str, Any]:
+    """How square the dark blob under a refined marker quad really is.
+
+    The edge finder fits four lines to whatever dark blob it is given, so a filled round hole
+    comes back as a clean "square" with corners on its rim. Measured on the blob itself: its
+    circularity (pi/4 for a square, 1 for a disc), how much of the fitted quad it fills (1 for
+    the marker, pi/4 for a disc inside its own square) and whether its outline simplifies to
+    four corners. Returns {"round": bool, "circularity", "fill", "corners"}; "round" is False
+    when it cannot be judged (better to keep a real marker than to drop it on a bad crop).
+    """
+    out: Dict[str, Any] = {"round": False, "circularity": None, "fill": None, "corners": None}
+    try:
+        q = np.array(quad, dtype=np.float32).reshape(-1, 2)
+        if q.shape[0] != 4:
+            return out
+        H, W = img_bgr.shape[:2]
+        x0, y0 = np.floor(q.min(axis=0)).astype(int)
+        x1, y1 = np.ceil(q.max(axis=0)).astype(int)
+        side = max(x1 - x0, y1 - y0, 4)
+        pad = int(max(6, 0.35 * side))
+        cx0, cy0 = max(0, x0 - pad), max(0, y0 - pad)
+        cx1, cy1 = min(W, x1 + pad + 1), min(H, y1 + pad + 1)
+        crop = img_bgr[cy0:cy1, cx0:cx1]
+        if crop.size == 0:
+            return out
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+        _t, bw = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+        cnts, _h = cv2.findContours(bw, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+        if not cnts:
+            return out
+        c = (q.mean(axis=0) - [cx0, cy0]).astype(float)
+        best = None
+        for k in cnts:
+            if cv2.pointPolygonTest(k, (float(c[0]), float(c[1])), False) >= 0:
+                if best is None or cv2.contourArea(k) > cv2.contourArea(best):
+                    best = k
+        if best is None:
+            return out
+        area = float(cv2.contourArea(best))
+        per = float(cv2.arcLength(best, True))
+        qa = float(abs(cv2.contourArea(q)))
+        if area <= 0 or per <= 0 or qa <= 0:
+            return out
+        # A blob much bigger than the quad is the background or the part, not the marker.
+        if area > 2.0 * qa:
+            return out
+        circ = 4.0 * np.pi * area / (per * per)
+        fill = area / qa
+        approx = cv2.approxPolyDP(best, 0.04 * per, True)
+        n = int(len(approx))
+        out.update(circularity=round(float(circ), 3), fill=round(float(fill), 3), corners=n)
+        out["round"] = bool(circ > ROUND_CIRCULARITY or (0.70 <= fill <= 0.84 and n != 4))
+    except Exception as e:      # a judgement, never a reason to lose the calibration
+        print(f"     (marker shape check skipped: {e})")
+    return out
+
+
+def _pads_inside(quad, inner_rects) -> int:
+    """How many detected pad centres lie inside the refined marker quad."""
+    try:
+        q = np.array(quad, dtype=np.float32).reshape(-1, 1, 2)
+        n = 0
+        for (ix, iy, iw, ih) in inner_rects:
+            if cv2.pointPolygonTest(q, (ix + iw / 2.0, iy + ih / 2.0), False) >= 0:
+                n += 1
+        return n
+    except Exception:
+        return 0
 
 
 def _record_marker(overlay: np.ndarray,
@@ -590,6 +678,23 @@ def calibrate_image(img_bgr: np.ndarray,
                 # objects passed the `>= 3` test and calibrated the photo off whichever was
                 # biggest — at "high" confidence, with no warning anywhere in the UI.
                 pattern_ok = _pattern_verified(outer_rect, inner_rects)
+                # The pads must be inside the square that was measured, not just inside the
+                # rough "outer" candidate: on the rubbing the outer was the whole rubbed area
+                # and the edge finder then measured one hole inside it.
+                if pattern_ok and _pads_inside(draw_corners, inner_rects) < 3:
+                    pattern_ok = False
+                    marker["unverified_reason"] = "pattern"
+                # A round blob is a hole, a washer or a screw head, never the printed square.
+                shape = _marker_shape(img_bgr, draw_corners)
+                marker["shape"] = shape
+                if shape.get("round"):
+                    pattern_ok = False
+                    marker["unverified_reason"] = "round"
+                elif marker["edge_px"] < SMALL_MARKER_FRAC * max(W, H):
+                    pattern_ok = False
+                    marker["unverified_reason"] = "small"
+                elif not pattern_ok:
+                    marker.setdefault("unverified_reason", "pattern")
                 # UNVERIFIED means "a square-ish dark thing", not "the CamScan marker". Run on
                 # six real customer photos of one part, none of which contained a marker at
                 # all, the detector latched onto a shadow or a tyre in every single one and
@@ -677,6 +782,11 @@ def calibrate_image(img_bgr: np.ndarray,
                 # A bare square found on the full frame is a guess about what the object IS,
                 # so it is never applied as a scale without confirmation.
                 marker["unverified"] = True
+                shape = _marker_shape(img_bgr, homography_corners or mapped)
+                marker["shape"] = shape
+                marker["unverified_reason"] = ("round" if shape.get("round") else
+                                               "small" if marker["edge_px"] < SMALL_MARKER_FRAC * max(W, H)
+                                               else "plain")
                 markers.append(marker)
                 print(f"  ✅ Plain square calibrated: {marker['edge_px']:.1f}px = {edge_len_mm}mm → {marker['mm_per_px']:.4f} mm/px (verify)")
         else:

@@ -13,7 +13,7 @@ real server, with the profiles in a temporary file (CAMSCAN_FIT_PROFILES):
   4. Download test coupon gives a binary STL.
   5. Build 3D part, with a 100 x 50 mm Top carrying four holes and an End with none: the
      preview body carries fit_profile from the active profile; the bed row says the
-     profile's bed; the fit check picks the Top (most holes) and Letter paper for en-US.
+     profile's bed; the fit check picks the Top (most holes) and A4 paper even for en-US (Letter only when chosen).
   6. 📄 1:1 hole template downloads a PDF (and mirrored, a -mirrored file); 🖨 Hole plate
      an STL; the End (no holes) shows the server's 422 reason in place.
   7. The job log has 'fitcheck' events, for the files and for the refusal.
@@ -178,6 +178,11 @@ def main():
             pg.wait_for_selector("#cal-fit", state="visible", timeout=5000)
             assert pg.eval_on_selector("#cal-fit-profile", "e=>e.value") == "Default"
             assert pg.input_value("#cal-fit-hole_comp_mm") == "0.2"
+            # The first-layer chamfer: the Default's 0.4 mm, with its one-line hint in sight.
+            assert pg.input_value("#cal-fit-bed_chamfer_mm") == "0.4", pg.input_value("#cal-fit-bed_chamfer_mm")
+            chw = pg.evaluate("document.getElementById('cal-fit-bed_chamfer_mm').closest('label').innerText")
+            assert "First-layer chamfer" in chw and "0 = off" in chw and "mm" in chw, chw
+            print(f"[PASS] Printer fit has the first-layer chamfer field — {' '.join(chw.split())}")
             how = pg.inner_text("#cal-fit-how")
             assert "notch" in how and "100 mm bar" in how, how
 
@@ -189,6 +194,7 @@ def main():
             pg.fill("#cal-fit-material", "ASA")
             pg.fill("#cal-fit-hole_comp_mm", "0.3")
             pg.fill("#cal-fit-slip_mm", "0.5")
+            pg.fill("#cal-fit-bed_chamfer_mm", "0.3")
             pg.fill("#cal-fit-bed-x", "300")
             pg.fill("#cal-fit-bed-y", "250")
             pg.fill("#cal-fit-bed-z", "300")
@@ -205,6 +211,7 @@ def main():
             assert st["active"] == "P1S ASA", st
             pp = st["profiles"]["P1S ASA"]
             assert pp["hole_comp_mm"] == 0.3 and pp["slip_mm"] == 0.5 and pp["bed_mm"] == [300, 250, 300], pp
+            assert pp["bed_chamfer_mm"] == 0.3, pp
             assert pp["printer"] == "Test printer" and pp["material"] == "ASA", pp
             assert pg.evaluate("window.CalibFit.active().name") == "P1S ASA"
             assert pg.eval_on_selector("#cal-fit-profile", "e=>e.value") == "P1S ASA"
@@ -226,11 +233,14 @@ def main():
             pg.fill("#cal-fit-r-z", "9.95")
             pg.click("#cal-fit-r-apply")
             out = pg.inner_text("#cal-fit-r-out")
-            assert "0.60 %" in out and "0.2 mm" in out and "Save" in out, out
+            assert "0.60 %" in out and "0.2 mm" in out, out
+            # Save sits right under the results (on a phone the form's Save is ~700 px above).
+            assert pg.locator("#cal-fit-r-save").is_visible(), "no Save under the results"
+            assert "P1S ASA" in pg.inner_text("#cal-fit-r-save"), pg.inner_text("#cal-fit-r-save")
             assert pg.input_value("#cal-fit-hole_comp_mm") == "0.2"
             assert pg.input_value("#cal-fit-shrink_xy_pct") == "0.6"
             assert pg.input_value("#cal-fit-shrink_z_pct") == "0.5"
-            pg.click("#cal-fit-save")
+            pg.click("#cal-fit-r-save")
             pg.wait_for_function("window.CalibFit.active().shrink_xy_pct === 0.6", timeout=5000)
             pp = json.load(open(prof_path))["profiles"]["P1S ASA"]
             assert pp["hole_comp_mm"] == 0.2 and pp["shrink_xy_pct"] == 0.6 and pp["shrink_z_pct"] == 0.5, pp
@@ -239,10 +249,10 @@ def main():
             name, data = _download(pg, lambda: pg.click("#cal-fit-coupon"))
             assert name == "fit-coupon.stl", name
             assert _stl_ok(data), f"the coupon is not a binary STL ({len(data)} bytes)"
-            pg.wait_for_function("document.getElementById('cal-fit-msg').innerText.includes('fit-coupon.stl')", timeout=5000)
+            pg.wait_for_function("document.getElementById('cal-fit-coupon-msg').innerText.includes('fit-coupon.stl')", timeout=5000)
             pg.fill("#cal-fit-pin", "20")
             pg.click("#cal-fit-coupon")
-            pg.wait_for_function("document.getElementById('cal-fit-msg').innerText.includes('3 to 12')", timeout=3000)
+            pg.wait_for_function("document.getElementById('cal-fit-coupon-msg').innerText.includes('3 to 12')", timeout=3000)
             pg.click("#cal-fit-close")
             pg.wait_for_selector("#cal-fit", state="detached", timeout=3000)
 
@@ -253,18 +263,36 @@ def main():
                                     timeout=30000) as first:
                 pg.evaluate("window.CalibPart3D.open()")
             body = json.loads(first.value.request.post_data)
-            assert body.get("fit_profile") == {"hole_comp_mm": 0.2, "shrink_xy_pct": 0.6, "shrink_z_pct": 0.5}, \
+            # All the profile's fit numbers: the pin fits and the chamfer too (the server falls
+            # back to the Default's fits and no chamfer for keys it is not sent).
+            assert body.get("fit_profile") == {"hole_comp_mm": 0.2, "shrink_xy_pct": 0.6, "shrink_z_pct": 0.5,
+                                               "slip_mm": 0.5, "snug_mm": 0.2, "press_mm": 0.0, "bed_chamfer_mm": 0.3}, \
                 body.get("fit_profile")
+            assert "bed_chamfer_mm" not in body, "a top-level chamfer override sent with the switch on"
             assert first.value.status == 200 and first.value.json().get("ok"), first.value.text()[:300]
             assert first.value.json()["info"].get("shrink"), "the build did not report the shrink"
             bed = pg.inner_text("#cal-part-bed-profile")
             assert "300 × 250 mm" in bed and "P1S ASA" in bed, bed
             assert pg.query_selector("#cal-part-bed-x") is None, "bed fields shown with a profile's bed"
             assert pg.query_selector("#cal-part-fit-open"), "no Printer fit link in the Build panel"
+            #    The chamfer: one line with an off switch; off sends bed_chamfer_mm 0 for this part only.
+            cht = pg.inner_text("#cal-part-chamfer")
+            assert "First-layer chamfer 0.3 mm" in cht and pg.is_checked("#cal-part-chamfer-on"), cht
+            with pg.expect_request(lambda r: "/api/export/part" in r.url and r.method == "POST"
+                                   and '"bed_chamfer_mm":0,' in (r.post_data or "").replace(" ", ""), timeout=15000) as off:
+                pg.uncheck("#cal-part-chamfer-on")
+            ob = json.loads(off.value.post_data)
+            assert ob["bed_chamfer_mm"] == 0 and ob["fit_profile"]["bed_chamfer_mm"] == 0.3, ob.get("bed_chamfer_mm")
+            assert "off for this part" in pg.inner_text("#cal-part-chamfer")
+            assert pg.evaluate("window.CalibJob.part().opts.no_chamfer") is True
+            with pg.expect_request(lambda r: "/api/export/part" in r.url and r.method == "POST", timeout=15000) as on:
+                pg.check("#cal-part-chamfer-on")
+            assert "bed_chamfer_mm" not in json.loads(on.value.post_data), "the switch back on still sends 0"
+            print(f"[PASS] the Build dialog's chamfer line switches it off per part — {cht}")
             pg.wait_for_selector("#cal-fit-check", timeout=5000)
             assert pg.eval_on_selector("#cal-fit-check", "e=>e.open"), "the fit check is closed with holes to check"
             assert pg.input_value("#cal-fit-check-view") == "top", pg.input_value("#cal-fit-check-view")
-            assert pg.input_value("#cal-fit-check-paper") == "letter", "en-US did not default to Letter"
+            assert pg.input_value("#cal-fit-check-paper") == "a4", "the paper did not default to A4 (Letter only when chosen)"
             help_ = pg.inner_text("#cal-fit-check-help")
             assert "100%" in help_ and "customer" in help_, help_
 
@@ -272,7 +300,9 @@ def main():
             with pg.expect_request(lambda r: "/api/fitcheck" in r.url, timeout=30000) as rq:
                 name, data = _download(pg, lambda: pg.click("#cal-fit-check-pdf"))
             fb = json.loads(rq.value.post_data)
-            assert fb["fitcheck"] == {"view": "top", "kind": "pdf", "paper": "letter", "mirror": False}, fb["fitcheck"]
+            fcb = {k: v for k, v in fb["fitcheck"].items() if k not in ("title", "job")}
+            assert fcb == {"view": "top", "kind": "pdf", "paper": "a4", "mirror": False}, fb["fitcheck"]
+            assert fb["fitcheck"].get("title"), "the fit check sends no part name for the sheet's header"
             assert fb.get("fit_profile") and fb["views"]["top"].get("holes"), "the fit check body is not the build's"
             assert name == "hole-check-top.pdf" and data[:5] == b"%PDF-", (name, data[:8])
             pg.wait_for_function("document.getElementById('cal-fit-check-status').innerText.includes('Saved')", timeout=5000)
@@ -283,11 +313,31 @@ def main():
             name, data = _download(pg, lambda: pg.click("#cal-fit-check-pdf"))
             assert name == "hole-check-top-mirrored.pdf" and data[:5] == b"%PDF-", name
             assert pg.evaluate("localStorage.getItem('camscan.fitPaper')") == "a4"
+            # The plate: numbered by default, mirrored with the PDF's switch, numbers off on request.
+            assert pg.is_checked("#cal-fit-check-numbers"), "plate numbers are off by default"
+            with pg.expect_request(lambda r: "/api/fitcheck" in r.url, timeout=30000) as rq:
+                name, data = _download(pg, lambda: pg.click("#cal-fit-check-plate"))
+            fc = json.loads(rq.value.post_data)["fitcheck"]
+            assert fc["mirror"] is True and fc["numbers"] is True and fc["kind"] == "plate", fc
+            assert name == "hole-check-top-mirrored.stl" and _stl_ok(data), (name, len(data))
+            pg.wait_for_function("document.getElementById('cal-fit-check-status').innerText.includes('numbered')", timeout=5000)
             pg.uncheck("#cal-fit-check-mirror")
-            name, data = _download(pg, lambda: pg.click("#cal-fit-check-plate"))
+            pg.uncheck("#cal-fit-check-numbers")
+            with pg.expect_request(lambda r: "/api/fitcheck" in r.url, timeout=30000) as rq:
+                name, data = _download(pg, lambda: pg.click("#cal-fit-check-plate"))
+            fc = json.loads(rq.value.post_data)["fitcheck"]
+            assert fc["mirror"] is False and fc["numbers"] is False, fc
             assert name == "hole-check-top.stl" and _stl_ok(data), (name, len(data))
+            print("[PASS] hole plate options reach /api/fitcheck — numbers on by default, Mirror names the file -mirrored")
             name, data = _download(pg, lambda: pg.click("#cal-fit-check-svg"))
             assert name == "hole-check-top.svg" and b"<svg" in data[:400], name
+            # A view with no holes is not offered ('Side — 0 holes' was); the server's refusal
+            # still stands behind it, so the option is put back by hand to check that.
+            offered = pg.evaluate("[...document.querySelectorAll('#cal-fit-check-view option')].map(o=>o.value)")
+            assert "end" not in offered and "top" in offered, f"view picker offers {offered}"
+            print(f"[PASS] the hole check's view picker leaves out views with no holes — offered {offered}")
+            pg.evaluate("(()=>{const s=document.getElementById('cal-fit-check-view');const o=document.createElement('option');"
+                        "o.value='end';o.textContent='End';s.appendChild(o);})()")
             pg.select_option("#cal-fit-check-view", "end")
             with pg.expect_response(lambda r: "/api/fitcheck" in r.url, timeout=30000) as rr:
                 pg.click("#cal-fit-check-pdf")
@@ -302,7 +352,7 @@ def main():
             evs = pg.evaluate("window.CalibLog.events().filter(e=>e.kind==='fitcheck')")
             oks = [e for e in evs if e.get("ok")]
             refused = [e for e in evs if not e.get("ok")]
-            assert len(oks) == 4 and {e["kind"] for e in evs} == {"fitcheck"}, evs
+            assert len(oks) == 5 and {e["kind"] for e in evs} == {"fitcheck"}, evs
             assert any(e.get("view") == "top" and e.get("holes") == 4 and e.get("file") == "pdf" for e in oks), oks
             assert {e.get("file") for e in oks} == {"pdf", "plate", "svg"}, oks
             assert refused and refused[-1].get("status") == 422 and refused[-1].get("view") == "end", refused
@@ -311,8 +361,29 @@ def main():
 
             #    Choosing the built-in Default again (never saved) gives the bed back to the fields.
             pg.evaluate("window.CalibFit.save('P1S ASA', null, false)")
-            pg.wait_for_function("window.CalibFit.activeName()==='Default' && !!document.getElementById('cal-part-bed-x')",
+            pg.wait_for_function("window.CalibFit.activeName()==='Default' && "
+                                 "(document.getElementById('cal-part-bed-profile')||{}).textContent.indexOf('256 × 256')>=0",
                                  timeout=5000)
+            assert pg.query_selector("#cal-part-bed-x") is None, "bed size editable in two places"
+
+            #    Results worked out on the unnamed Default: Save offers a name first, so an ASA
+            #    job's shrink does not silently land in the profile a PETG job will use.
+            pg.evaluate("window.CalibFit.open('coupon')")
+            pg.wait_for_selector("#cal-fit", state="visible", timeout=5000)
+            assert pg.eval_on_selector("#cal-fit-profile", "e=>e.value") == "Default"
+            pg.fill("#cal-fit-r-bar", "99.5")
+            pg.click("#cal-fit-r-apply")
+            pg.wait_for_selector("#cal-fit-r-name", state="visible", timeout=3000)
+            assert "e.g. P1S ASA" in pg.evaluate("document.getElementById('cal-fit-r-name').closest('label').innerText"), "no name example"
+            assert pg.locator("#cal-fit-r-savedef").count() == 1 and pg.locator("#cal-fit-r-savenew").count() == 1
+            pg.fill("#cal-fit-r-name", "Mk4 PETG")
+            pg.click("#cal-fit-r-savenew")
+            pg.wait_for_function("window.CalibFit.activeName()==='Mk4 PETG'", timeout=5000)
+            st = json.load(open(prof_path))
+            assert "Mk4 PETG" in st["profiles"] and st["profiles"]["Mk4 PETG"]["shrink_xy_pct"] == 0.5, st["profiles"].keys()
+            assert "Default" not in st["profiles"] or st["profiles"]["Default"].get("shrink_xy_pct") != 0.5, "Default overwritten"
+            print("[PASS] results on the Default are saved under a new name, not over Default")
+            pg.click("#cal-fit-close")
 
             assert not errors, f"page errors: {errors}"
             browser.close()

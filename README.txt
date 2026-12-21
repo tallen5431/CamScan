@@ -148,6 +148,44 @@ shows where the time still goes, which decides what gets built next.
 
 Single-photo (Extrude) parts download as STEP and OBJ too.
 
+PINS AND PEGS. Hole type "Pin / peg" with a fit — Slip (slides in), Snug (pushes in by hand)
+or Press (pressed or tapped in) — cuts the hole from the numbers the fit coupon's back row
+measured on your printer (the hole compensation is not added on top).
+
+FIRST-LAYER CHAMFER. The first layer squashes out, which makes holes on the bed side and the
+bottom edge print tight ("elephant's foot"). The STL gets a small 45° chamfer there (0.4 mm;
+change it in 🎯 Printer fit, 0 = off). STEP and OBJ stay sharp.
+
+HOLLOW COVERS BY DEFAULT. A long, flat part built from a Top view starts as a hollow cover
+with 3 mm walls (type 0 for a solid block); with the wall box cleared, the main button
+becomes "Set wall thickness" rather than downloading a 30 kg brick.
+
+TOO LONG FOR YOUR BED? The Build dialog says "✂ Too big — split to fit". One tap cuts the part
+into the fewest pieces that fit your printer's bed (from 🎯 Printer fit, 256 mm if none),
+with the cuts placed clear of holes and posts. Move a cut with − / + or type it (mm from the
+left end of the Top view; a lengthwise cut is mm from the lower edge); Add a cut, ✕ to
+remove one. How the pieces join:
+  - Joining tab inside (chosen for hollow covers): a thin tab, printed separately, glued
+    inside across each joint.
+  - Pins (chosen for solid parts): short pins in holes on both cut faces line the pieces up
+    (printed pins, 1.75 mm filament or steel dowels — ream the holes with a drill of the
+    dowel's size for steel).
+  - None — glue flat.
+"⬇ Download pieces (ZIP)" gives one STL per piece, the tabs or pins, and ASSEMBLY.txt
+(which piece goes where, which faces meet). STEP and OBJ stay one whole part.
+Gluing: dry-fit, sand the cut faces flat, glue (ASA/ABS: acetone, ABS slurry or epoxy;
+PETG: epoxy or CA; PLA: CA or epoxy — epoxy for a car part that lives outdoors), clamp it
+deck-down on something flat, fill the fine V at the seam.
+
+SQUARE UP + A FACE ABOVE OR BELOW THE RULER. They now work together, in either order: square
+up an angled photo, then 📐 → "Measuring a face above or below the ruler?" (or "Set height →"
+in the Square up message) and enter, say, −45 for a cover's bottom edge 45 mm below the
+ruler. With no lens data the height part is an estimate (it says so).
+
+TRACING SMALL HOLES. Holes under 2.5 mm across are ignored, and the ruler's own holes are
+never counted. If small holes in the part were not traced, it says how many: add them with
+◯ Circle.
+
 --------------------------------------------------------------------------------
 QUICK START: PHOTOS TO 3D PART
 --------------------------------------------------------------------------------

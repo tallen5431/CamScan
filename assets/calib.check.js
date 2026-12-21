@@ -43,7 +43,7 @@
     var cam = (o.data && o.data.camera) || {}, span = o.referenceSpanWarning ? o.referenceSpanWarning() : null;
     return { scale: b ? b.source : null, perspective: b ? !!b.perspective : null, ref_px: b ? r2(b.refPx || 0) : null,
              squared: ref && ref.kind === 'squared' ? { reference: ref.reference || null, tilt_deg: ref.tilt_deg, surface: ref.surface || null } : null,
-             plane_mm: o._featureHeightMM || 0, marker_conf: (o.data && o.data.calibration_confidence) || null,
+             plane_mm: (o.featureHeightMM ? o.featureHeightMM() : o._featureHeightMM) || 0, marker_conf: (o.data && o.data.calibration_confidence) || null,
              focal: cam.focal_source || null, cam_tilt_deg: cam.tilt_deg != null ? cam.tilt_deg : null,
              span_ratio: span ? r2(span.ratio) : null,
              phone: { model: ph.model || null, lens: ph.lens_kind || null, f35: ph.focal_35mm || null, tilt: ph.gravity_source || null,

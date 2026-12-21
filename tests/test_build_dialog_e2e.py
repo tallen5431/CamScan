@@ -291,11 +291,14 @@ def _stubbed(pg):
         assert len(bodies) > n and bodies[-1].get("axis_source") == {"width": "end"}, \
             f"Use End did not send axis_source: {bodies[-1] if bodies else None}"
         assert pg.evaluate("window.CalibJob.part().opts.axis_source.width") == "end"
-        #    The bed is the viewer's: a 700 mm bed fits it in one piece.
-        pg.fill("#cal-part-bed-x", "700")
+        #    The bed is edited in one place (🎯 Printer fit); Build shows it as text with a link.
+        #    A bed from this browser (older pages kept it) still counts: 700 mm fits in one piece.
+        assert pg.query_selector("#cal-part-bed-x") is None, "bed size editable in the Build dialog too"
+        assert "Print bed 256 × 256 mm" in pg.inner_text("#cal-part-bed-profile"), pg.inner_text("#cal-part-bed-profile")
+        pg.evaluate("localStorage.setItem('camscan.printBed','[700,256]');document.dispatchEvent(new Event('camscan-fit-changed'))")
         pg.wait_for_function("!document.getElementById('cal-part-status').innerText.includes('pieces')", timeout=5000)
-        assert pg.evaluate("localStorage.getItem('camscan.printBed')") == "[700,256]"
-        pg.fill("#cal-part-bed-x", "256")
+        assert "700 × 256 mm" in pg.inner_text("#cal-part-bed-profile"), pg.inner_text("#cal-part-bed-profile")
+        pg.evaluate("localStorage.removeItem('camscan.printBed');document.dispatchEvent(new Event('camscan-fit-changed'))")
         pg.click("#cal-part-panel button[aria-label='Close']")
 
         # 2b. A refusal that carries `detail`: both Match buttons, from the data, not the text.
@@ -428,8 +431,17 @@ def _phone(browser, notes):
     pg.wait_for_function("+document.getElementById('cal-part-3d').getAttribute('data-faces')>0", timeout=8000)
     iso = pg.evaluate("document.getElementById('cal-part-3d').toDataURL()")
 
-    # 4a. The downloads are on the first screen.
+    # 4a. The downloads, and the 3D part itself, are on the first screen; the view rows fold
+    #     into one line ("Top 200 × 90 ✓ · End 90 × 25 ✓ · Edit views ▸").
     assert pg.evaluate("document.getElementById('cal-part-panel').scrollTop") == 0
+    vs = pg.inner_text("#cal-part-views-sum")
+    assert "Top 200 × 90" in vs and "Edit views" in vs, f"views line {vs!r}"
+    assert not pg.locator("#cal-part-row-top").is_visible(), "view rows open on a phone"
+    c3 = pg.locator("#cal-part-3d").bounding_box()
+    assert c3 and c3["y"] >= 0 and c3["y"] + 80 <= 844, f"the 3D part is not on the first screen: {c3}"
+    wide = pg.evaluate("(()=>{const p=document.getElementById('cal-part-panel');return [p.scrollWidth,p.clientWidth,document.documentElement.scrollWidth];})()")
+    assert wide[0] <= wide[1] + 1 and wide[2] <= 391, f"sideways scroll at 390 px: {wide}"
+    print(f"[PASS] phone Build dialog leads with the 3D part — views line {vs!r}, 3D at y={c3['y']:.0f}")
     for sel in ("#cal-part-build", "#cal-part-status"):
         b = pg.locator(sel).bounding_box()
         assert b["y"] >= 0 and b["y"] + min(b["height"], 46) <= 844, f"{sel} off screen: {b}"
@@ -440,10 +452,20 @@ def _phone(browser, notes):
     small = pg.evaluate("""(()=>{const bad=[]; const r=e=>e.getBoundingClientRect();
       document.querySelectorAll('#cal-part-card label:has(input[type=checkbox])').forEach(e=>{ if(e.offsetParent && r(e).height<44) bad.push('check '+r(e).height); });
       document.querySelectorAll('[data-view3d]').forEach(e=>{ if(r(e).height<40) bad.push('chip '+r(e).height); });
-      document.querySelectorAll('#cal-part-card [id^=cal-part-row-] button').forEach(e=>{ if(r(e).height<44||r(e).width<44) bad.push('row '+r(e).width+'x'+r(e).height); });
+      document.querySelectorAll('#cal-part-card [id^=cal-part-row-] button').forEach(e=>{ if(e.offsetParent && (r(e).height<44||r(e).width<44)) bad.push('row '+r(e).width+'x'+r(e).height); });
       const x=document.querySelector("#cal-part-panel button[aria-label='Close']"); if(r(x).height<44||r(x).width<44) bad.push('close');
       return bad;})()""")
     assert not small, f"targets under size: {small}"
+    #     ...and the row buttons, once the views are opened, carry words and are finger-sized.
+    pg.click("#cal-part-views-sum")
+    pg.wait_for_selector("#cal-part-row-top", state="visible", timeout=3000)
+    rows = pg.evaluate("""(()=>{const bad=[]; const r=e=>e.getBoundingClientRect();
+      document.querySelectorAll('#cal-part-card [id^=cal-part-row-] button').forEach(e=>{ if(e.offsetParent && (r(e).height<44||r(e).width<44)) bad.push(e.textContent+' '+r(e).width+'x'+r(e).height); });
+      return bad;})()""")
+    assert not rows, f"row targets under size: {rows}"
+    words = pg.inner_text("#cal-part-row-top")
+    assert "Turn" in words and "Flip" in words, f"row buttons without words: {words!r}"
+    pg.click("#cal-part-views-sum")
 
     # 4c. A vertical swipe on the canvas scrolls the dialog and leaves the part as it was.
     pg.evaluate("""(()=>{const p=document.getElementById('cal-part-panel'), c=document.getElementById('cal-part-3d');
@@ -490,7 +512,10 @@ def _phone(browser, notes):
 
 
 def main():
-    env = dict(os.environ, PORT=PORT, HOST="127.0.0.1")
+    # Printer profiles in a temporary file: a profile saved on this machine (data/fit_profiles.json)
+    # would otherwise set the bed and the pin fits this test reads.
+    env = dict(os.environ, PORT=PORT, HOST="127.0.0.1",
+               CAMSCAN_FIT_PROFILES=os.path.join(tempfile.mkdtemp(prefix="camscan-e2e-"), "fit_profiles.json"))
     srv = subprocess.Popen([sys.executable, "app.py"], cwd=str(ROOT), env=env,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     notes = []

@@ -167,7 +167,7 @@ def main():
     check("a lone Top asks for a Side or End photo, or a typed height",
           "Add a Side or End photo for the height, or type the height" in o["missingTop"],
           o["missingTop"])
-    check("Top + End needs nothing more", o["missingAll"] == "Every size has a view.", o["missingAll"])
+    check("Top + End needs nothing more", o["missingAll"] == "Length, width and height all come from your photos.", o["missingAll"])
 
     m = o["mmText"] or {}
     check("a refusal's text is read back into which views disagree",
@@ -207,14 +207,14 @@ def main():
           len(pp["summary"]) == 1 and pp["summary"][0].startswith("Part:") and any("A warning." in n for n in pp["notes"])
           and any("pieces" in n for n in pp["notes"]), str(pp))
     check("a cover whose Top came from a ruler line, no offset, gets the raised-face note with its height",
-          "Measuring a raised face → −45 mm" in o["raised"], o["raised"])
+          "Measuring a face above or below the ruler?” → −45 mm" in o["raised"], o["raised"])
     check("...not on a solid part, nor once an offset is set",
           "raised face" not in o["raisedSolid"] and "raised face" not in o["raisedSet"],
           o["raisedSolid"] + " | " + o["raisedSet"])
     mb = o["matchBoth"]
     check("Match buttons each say what else they move",
           "Scale End to match Top ×0.943 — its height too, 50 → 47 mm" in mb
-          and "Scale Top to match End ×1.061 — its length too, 700 → 742 mm" in mb and "Measuring a raised face" in mb, mb)
+          and "Scale Top to match End ×1.061 — its length too, 700 → 742 mm" in mb and "Measuring a face above or below the ruler?" in mb, mb)
     mp = o["matchPinned"]
     check("no 'Scale Top' button when a typed size pins the Top; a note says why",
           mp.count("data-match=") == 1 and 'data-match="end"' in mp and "Scale End to match your width" in mp

@@ -41,7 +41,9 @@ figcaption { font-size: .85rem; color: var(--soft); }
 .no { color: var(--bad); font-weight: 700; }
 .box { background: var(--tint); border-left: 4px solid var(--accent); border-radius: 6px; padding: 10px 12px; margin: 8px 0; }
 a { color: var(--accent); }
-.links a { display: inline-block; margin: 2px 10px 2px 0; }
+/* 44 px rows: these are tapped on a phone, and a bare text link was 24 px tall */
+.links a { display: inline-flex; align-items: center; min-height: 44px; padding: 0 12px; margin: 2px 8px 2px 0;
+           border: 1px solid var(--line); border-radius: 8px; text-decoration: none; }
 .foot { color: var(--soft); font-size: .85rem; margin-top: 18px; }
 .print { margin: 0 0 14px; }
 .print button { font: inherit; padding: 8px 14px; border-radius: 8px; border: 1px solid var(--line); background: #fff; cursor: pointer; }
@@ -82,6 +84,8 @@ holes matter most. This takes about 10 minutes.</p>
 <p>Lay a ruler, a tape measure, or a plain A4 or Letter sheet <b>flat against the face you are photographing</b> &mdash;
 not beside the part, and not on the table under it. Do this for every photo. If you only do one face well, make it the
 <b>mounting face</b> (the side that bolts or clips on).</p>
+<p><b>Cover lying open-side down?</b> Its bottom edge is lower than the ruler on top of it &mdash; enter that height
+after tracing (the app asks whether the face you traced is higher or lower than the ruler).</p>
 <div class="row">
 <figure>
 <svg viewBox="0 0 220 110" role="img" aria-label="Ruler lying on top of the part">
@@ -108,7 +112,8 @@ not beside the part, and not on the table under it. Do this for every photo. If 
 <li>Hold the phone <b>parallel to the face</b>, looking straight at it, not at an angle.</li>
 <li>Get the <b>whole part in the frame</b>, with a little space round it.</li>
 <li>Use <b>good, even light</b> (daylight or a bright room). No harsh shadows across the edges.</li>
-<li><b>No zoom</b>, and do not use the 0.5&times; lens &mdash; step back to about 30-50 cm instead.</li>
+<li><b>No zoom</b>, and do not use the 0.5&times; lens &mdash; step back instead, until the whole part fits with a
+little space round it (about 1 m for a 90 cm part, 30-50 cm for a small one).</li>
 <li><b>One photo per face:</b> top, side and end.</li>
 </ul>
 <div class="row">
@@ -154,7 +159,8 @@ straight on and in focus.</p>
 accurate thing you can send. Paper lies flat, so it records the true hole positions.</p>
 <ol>
 <li><b>Tape a sheet of paper</b> over the mounting face so it cannot slide.</li>
-<li><b>Rub the side of a pencil</b> over the paper. The holes and the edges show up as clean shapes in the grey.</li>
+<li><b>Rub the side of a pencil</b> over the paper. The holes and the edges show up as clean shapes in the grey.
+<b>Rub hard so the holes show clearly</b>, and mark each hole's centre with a dot.</li>
 <li>Mark which way is up, and which side faces you.</li>
 <li><b>Lay a ruler on the sheet</b> (or draw a line along one and write its length, e.g. 100 mm).</li>
 <li>Take the sheet off, lay it <b>flat on a table</b> and photograph it straight on &mdash; or scan it.</li>
@@ -209,8 +215,10 @@ accurate thing you can send. Paper lies flat, so it records the true hole positi
 
 <section id="markers">
 <h2><span class="n">7</span>Optional: a printed size card</h2>
-<p>If you have a printer, a printed marker card laid flat on the face works like a ruler. Print it at
+<p>If you have a printer, a printed marker card laid flat on the face can set the size for a <b>small part</b>. Print it at
 <b>100% / actual size</b> (not "fit to page").</p>
+<p class="box"><b>For parts longer than about 30 cm, use a ruler or tape along the part; the card is too small.</b>
+A 4 cm card next to a 90 cm part can put every size out by several percent.</p>
 <p class="links">
 <a href="markers/camscan-wallet-card.svg" target="_blank" rel="noopener">Wallet card</a>
 <a href="markers/camscan-marker-40mm.svg" target="_blank" rel="noopener">40 mm marker</a>

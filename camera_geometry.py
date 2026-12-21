@@ -61,6 +61,13 @@ DEFAULT_HFOV_DEG: float = 68.0
 # plane is already within the pipeline's own noise.
 MIN_CORRECTABLE_HEIGHT_MM: float = 1.0
 
+# A face more than this fraction of the way from the reference to the lens is not corrected:
+# the estimate there rests mostly on the focal length, which may be assumed. Matches the
+# page's own "past a third of the way to the lens" rule (parallaxPctFor, the line scale).
+MAX_HEIGHT_FRACTION: float = 1.0 / 3.0
+MAX_FACE_HEIGHT_MM: float = 500.0
+PLANE_DISTANCE_RANGE_MM = (1.0, 100000.0)
+
 
 # ----------------------------------------------------------------------------------
 # EXIF
@@ -335,6 +342,79 @@ def homography_at_height(H_unit, edge_mm: float, focal_px: float, cx: float, cy:
         return [[float(v) for v in row] for row in H_unit_h]
     except (np.linalg.LinAlgError, ValueError, TypeError):
         return None
+
+
+def homography_mm_at_height(H_mm, plane_distance_mm: float, height_mm: float,
+                            from_height_mm: float = 0.0) -> list:
+    """The image px -> mm homography of a face PARALLEL to the reference, `height_mm` above
+    the reference's plane (toward the camera; a face below it is negative), given H_mm, an
+    exact metric rectification currently in force for the face at `from_height_mm` — Square
+    up's, say — and D = `plane_distance_mm`, the camera's perpendicular distance to the
+    REFERENCE's plane (square_up.py returns it).
+
+    Why it is this simple: Square up builds H = A [d1; d2; n] K^-1 with A a scale s, an
+    in-plane turn or flip and a shift, and picks s so the ruler line reads its length. The ruler
+    therefore lies on n.X = s, so s IS D. A face at height h meets every pixel's ray at
+    (D-h)/D of the distance to the ruler's plane, so its plane coordinates are the ruler-plane
+    coordinates times k = (D-h)/D:  H_h = diag(k, k, 1) H_ruler  (scaling about the plane's
+    origin: a shift away from the exact form, and sizes ignore shifts). From a face at h0 to
+    one at h1, k = (D-h1)/(D-h0): re-applying a height is a no-op, 0 gives H_ruler back, and
+    squaring up at a height or adding the height afterwards give the same matrix.
+    Measured against the true geometry: D equals the true perpendicular distance, and
+    diag(k) H equals homography_at_height(H, 1, f, cx, cy, h), both to float precision.
+
+    homography_at_height is not reused for the squared case because it needs f and the image
+    centre to match the ones Square up used, on every later call, including after a reopened
+    job's downscale. Storing D needs neither.
+
+    Returns a nested list normalised to H[2][2] = 1. Raises ValueError, in words, for a
+    matrix that is not a finite, non-degenerate 3x3, a distance outside 1..100000 mm, or a
+    height that is not finite, beyond 500 mm, or a third or more of the way to the camera.
+    """
+    try:
+        H = np.asarray(H_mm, float)
+    except (TypeError, ValueError):
+        raise ValueError("The scale's homography is not a 3x3 matrix of numbers.")
+    if H.shape != (3, 3) or not np.all(np.isfinite(H)):
+        raise ValueError("The scale's homography is not a finite 3x3 matrix.")
+    if abs(float(np.linalg.det(H))) < 1e-18 or float(H[2, 2]) == 0.0:
+        raise ValueError("The scale's homography is degenerate.")
+    try:
+        D = float(plane_distance_mm)
+        h0, h1 = float(from_height_mm), float(height_mm)
+    except (TypeError, ValueError):
+        raise ValueError("The camera distance and the face heights must be numbers.")
+    lo, hi = PLANE_DISTANCE_RANGE_MM
+    if not (math.isfinite(D) and lo <= D <= hi):
+        raise ValueError("The camera's distance to the reference must be between 1 and 100000 mm.")
+    for h in (h0, h1):
+        if not math.isfinite(h) or abs(h) > MAX_FACE_HEIGHT_MM:
+            raise ValueError("The face height must be a number of millimetres between -500 and 500.")
+        if abs(h) >= D * MAX_HEIGHT_FRACTION:
+            raise ValueError(f"A face {abs(h):g} mm from the reference is more than a third of "
+                             f"the way to the camera (about {D:.0f} mm away).")
+    k = (D - h1) / (D - h0)
+    out = np.diag([k, k, 1.0]) @ H
+    out = out / out[2, 2]
+    return [[float(v) for v in row] for row in out]
+
+
+def plane_distance_from_homography_mm(H_mm, focal_px: float, cx: float, cy: float) -> Optional[float]:
+    """The camera's perpendicular distance (mm) to the plane an exact px -> mm homography
+    rectifies, from the pose. For squared-up scales saved before Square up returned
+    plane_distance_mm: exact when `focal_px` is the focal length Square up used (EXIF, or the
+    same assumed lens), and off by the same fraction as the focal length otherwise."""
+    try:
+        f = float(focal_px)
+        if not (math.isfinite(f) and f > 0):
+            return None
+        pose = pose_from_homography(H_mm, 1.0, f, float(cx), float(cy))
+    except (TypeError, ValueError):
+        return None
+    if pose is None:
+        return None
+    d = pose.get("plane_distance_mm")
+    return float(d) if d is not None and math.isfinite(d) and d > 0 else None
 
 
 def focal_px_from_marker(H_unit, edge_mm: float, cx: float, cy: float) -> Optional[float]:

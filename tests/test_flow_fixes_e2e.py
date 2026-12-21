@@ -237,7 +237,11 @@ def run(browser, errors, dialogs):
     pg.click("#cal-job-panel button[aria-label='Close']")
 
     # 7. On a phone the Detail bar is one docked row; its background lets touches through.
-    assert not _simple(pg), "a reopened side should be in the full toolbar"
+    # A side reopened from the job keeps simple mode (it used to switch it off for good, so the
+    # next photo and every later job lost the guided card); "Mark up ▸" leaves it.
+    assert _simple(pg), "a reopened side should keep the guided card"
+    pg.locator("#cal-simple button", has_text="Mark up").first.click()
+    pg.wait_for_function("!document.body.classList.contains('camscan-simple')", timeout=3000)
     replies.append({"ok": True, "points": SLAB, "holes": []})
     pg.evaluate(f"{OV}.autoOutline([400,300])")
     pg.wait_for_selector("#cal-trace-detail", timeout=5000)

@@ -9,14 +9,15 @@
 // Everything is stored on the part's view object (CalibJob.part().views[role]), keyed by the
 // hole's annotation id, so a hole keeps its size when the outline is traced again or the holes
 // come back in another order:
-//   v.hole_spec = { <ann id>: { type, size, d_mm, depth_mm, from, slot, boss, c: [x, y] } }
+//   v.hole_spec = { <ann id>: { type, size, d_mm, depth_mm, from, slot, boss, fit, c: [x, y] } }
+//                 (fit: slip | snug | press, a pin hole's only)
 //   v.pins      = [ { a: <ann id>, b: <ann id>, mm, src } ]
 // `c` is the hole's centre in the outline's own units, used to find the hole again when a
 // re-trace gives it a new id. viewSpec (calib.part3d.js) turns both into the index-aligned
 // hole_specs / pins lists the server takes (specsFor, pinsFor).
 //
 // window.CalibHoles = { TYPES, loadTable, table, ids, measure, nearest, specsFor, pinsFor,
-//                       rekey, section, refresh, parseLen, AXES_UV }
+//                       rekey, section, refresh, parseLen, AXES_UV, overlaps }
 (function(){
   'use strict';
   function esc(s){ return String(s == null ? '' : s).replace(/[&<>"]/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]; }); }
@@ -38,11 +39,20 @@
     ['insert', 'Heat-set insert'],
     ['nut', 'Nut trap'],
     ['pilot', 'Pilot for self-tapping screw'],
-    ['trim', 'Trim clip / push-pin']
+    ['trim', 'Trim clip / push-pin'],
+    // The coupon's back row measures slip / snug / press fits; this is the hole that uses them.
+    ['pin', 'Pin / peg (slides, pushes or presses in)']
   ];
   var TYPE_LABEL = {}; TYPES.forEach(function(t){ TYPE_LABEL[t[0]] = t[1]; });
-  var SIZED = { clearance: 1, countersink: 1, counterbore: 1, insert: 1, nut: 1, pilot: 1, trim: 1 };
-  var TYPED_D = { plain: 1, trim: 1 };                 // a typed (calipers) diameter means something
+  var SIZED = { clearance: 1, countersink: 1, counterbore: 1, insert: 1, nut: 1, pilot: 1, trim: 1, pin: 1 };
+  var TYPED_D = { plain: 1, trim: 1, pin: 1 };         // a typed (calipers) diameter means something
+  // Types whose size can be read off the traced hole. An insert, nut or pilot hole is not the
+  // screw's size: a 9 mm hole (it clears an M8) "matched" the M5 insert, the biggest in the
+  // table, at +2.58 mm. Those start on "Pick the screw size" and are cut as traced until then.
+  var GUESS = { clearance: 1, countersink: 1, counterbore: 1, trim: 1, pin: 1 };
+  // A pin's fit, as the fit coupon's back row measured it (fit_profile slip_mm / snug_mm / press_mm).
+  var FITS = [['slip', 'Slip — slides in freely'], ['snug', 'Snug — pushes in by hand'], ['press', 'Press — pressed or tapped in']];
+  var FIT_FIELD = { slip: 'slip_mm', snug: 'snug_mm', press: 'press_mm' };
   // A view's own axes (u across, v up), as part_builder's AXES: a slot runs along one of them.
   var AXES_UV = { top: ['length', 'width'], side: ['length', 'height'], end: ['width', 'height'] };
   var PIN_SRC = [['calipers', 'Calipers'], ['tape', 'Tape'], ['typed', 'From a drawing']];
@@ -72,10 +82,24 @@
   // The size nearest a measured diameter, by the server's rule (holes_table.suggest): the hole,
   // or for a countersink / counterbore the head too, since a photo of the face shows the head.
   // Ties go to the size listed first (metric). {size, d, diff, match} or null.
+  // The overlay is set to inches: imperial screws are then the ones to offer first.
+  function inchJob(){
+    var el = document.querySelector('.cal-view'), o = el && el.__overlay;
+    return !!(o && o.opts && o.opts.units === 'in');
+  }
+  var METRIC_PREFER_MM = 1.0;   // holes_table.METRIC_PREFER_MM: a traced 8.41 mm hole is M8, not 5/16"
+  function isMetric(size){ return /^M/.test(String(size || '')); }
   function nearest(type, d){
+    var best = nearestIn(type, d, null);
+    if(!best || !(type === 'clearance' || type === 'countersink' || type === 'counterbore')) return best;
+    var inch = inchJob(), mine = nearestIn(type, d, function(r){ return isMetric(r.size) !== inch; });
+    return mine && Math.abs(mine.diff) <= Math.abs(best.diff) + METRIC_PREFER_MM ? mine : best;
+  }
+  function nearestIn(type, d, keep){
     if(!(d > 0)) return null;
     var best = null;
     rows(type).forEach(function(row){
+      if(keep && !keep(row)) return;
       var c = [['hole', row.d]];
       if(type === 'countersink' || type === 'counterbore') c.push(['head', row.head_d]);
       c.forEach(function(x){
@@ -129,11 +153,15 @@
     if(!s || !TYPE_LABEL[s.type] || !s.type) return null;
     // Out of the server's range (a job saved before the checks): left out, not sent.
     function pos(x, key){ x = Number(x); return (isFinite(x) && x > 0 && inRange(key, x)) ? x : null; }
+    // An insert, nut or pilot hole with no size yet is not sent: the server would pick the size
+    // nearest the trace, which for these is a guess (see GUESS). It is cut as traced meanwhile.
+    if(SIZED[s.type] && !GUESS[s.type] && !(typeof s.size === 'string' && s.size)) return null;
     var out = { type: s.type, size: (SIZED[s.type] && typeof s.size === 'string' && s.size) ? s.size : null,
                 d_mm: TYPED_D[s.type] ? pos(s.d_mm, 'd_mm') : null, depth_mm: pos(s.depth_mm, 'depth_mm'),
                 from: s.from === 'far' ? 'far' : 'near', slot: null,
                 boss: s.boss === true ? true : s.boss === false ? false : null };
     if(s.slot && (s.slot.dir === 'u' || s.slot.dir === 'v') && pos(s.slot.travel_mm, 'travel')) out.slot = { dir: s.slot.dir, travel_mm: pos(s.slot.travel_mm, 'travel') };
+    if(s.type === 'pin') out.fit = FIT_FIELD[s.fit] ? s.fit : 'snug';
     return out;
   }
   // The index-aligned hole_specs list for the request, or null when no hole has a type.
@@ -256,16 +284,18 @@
   }
   function f1(x){ return (Math.round(x * 10) / 10).toFixed(1); }
   function f2(x){ return (Math.round(x * 100) / 100).toFixed(2); }
-  function signed(x){ return (x >= 0 ? '+' : '−') + f2(Math.abs(x)); }
 
   // ---- the "🔩 Holes (n)" section ---------------------------------------------------------
   // ctx = { role, v, src: 'view'|'pattern', featRole (the view its holes land on), name (as the
-  //         server names it in warnings: 'Top view', 'hole pattern'), save(), preview(), info() }
+  //         server names it in warnings: 'Top view', 'hole pattern'), save(), preview(), info(),
+  //         shape() (the preview's outline of featRole, for the small map), hollow() (a cover
+  //         open underneath: inserts go in from its underside) }
   var CTL = 'min-height:40px;padding:4px 6px;background:#0b1013;border:1px solid #29414c;border-radius:8px;color:#eef;' +
             'font:13px Segoe UI,system-ui,sans-serif;max-width:100%;box-sizing:border-box;';
   var BTN = 'min-height:40px;padding:4px 10px;border-radius:8px;background:#151a1f;color:#cfe6ee;border:1px solid #29414c;' +
             'font:600 12.5px Segoe UI,system-ui,sans-serif;cursor:pointer;';
-  var openState = {}, lastEdited = {}, sections = {}, logTimers = {}, pinDraft = {};
+  var HINT = 'font-size:11.5px;color:#7f9aa5;line-height:1.4;';
+  var openState = {}, lastEdited = {}, sections = {}, logTimers = {}, pinDraft = {}, mapHi = {};
 
   function select(opts, value, attrs){
     var el = document.createElement('select');
@@ -302,17 +332,86 @@
     }, 1200);
   }
 
-  // What the server made of hole k: "cut 4.7 mm · M4 countersunk · moved 0.3 mm".
-  function resultText(ctx, k){
+  // Which physical face "near" and "far" are, in words. "From: this face / far face" said
+  // nothing about which face that is, and on a cover an insert almost always goes in from the
+  // underside while the old default was the photo's face (the top).
+  function faces(featRole){
+    return featRole === 'top' ? { near: 'top', far: 'underside', nearLong: 'top (the face in the photo)', farLong: 'underside' }
+                              : { near: 'photo face', far: 'far side', nearLong: 'the face in the photo', farLong: 'the far side' };
+  }
+  function fromWords(ctx, s){
+    if(!s || !s.type || s.type === 'plain' || s.type === 'trim' || s.type === 'pin') return '';
+    var fw = faces(ctx.featRole), far = s.from === 'far';
+    // A nut trap is cut on the face opposite the one the screw goes in from (hole_features).
+    if(s.type === 'nut') return 'nut trap on the ' + (far ? fw.near : fw.far);
+    return 'from the ' + (far ? fw.far : fw.near);
+  }
+
+  // Where hole k is on its view, from the server's report (u along, v up, as the drawing below
+  // shows it): "left end, upper — 60 mm from the left end, 40 mm from the upper edge". Four
+  // rows of "⌀ 8.98 mm traced" never said which hole was which.
+  function panelSize(info, role){
+    var z = info && info.size_mm; if(!z) return null;
+    return role === 'top' ? [z[0], z[1]] : role === 'side' ? [z[0], z[2]] : role === 'end' ? [z[1], z[2]] : null;
+  }
+  function whereText(ctx, k){
+    var info = ctx.info(), f = feature(info, ctx.featRole, ctx.src, k), ps = panelSize(info, ctx.featRole);
+    if(!f || !ps || !isFinite(f.u) || !isFinite(f.v)) return '';
+    var ax = AXES_UV[ctx.featRole] || ['length', 'width'];
+    var lr = f.u < ps[0] / 3 ? 'left' : f.u > 2 * ps[0] / 3 ? 'right' : 'middle';
+    var ud = f.v > ps[1] * 0.6 ? 'upper' : f.v < ps[1] * 0.4 ? 'lower' : 'centre';
+    var fromL = lr === 'right' ? 'from the right end' : 'from the left end', du = lr === 'right' ? ps[0] - f.u : f.u;
+    var fromE = ud === 'lower' ? 'from the lower edge' : 'from the upper edge', dv = ud === 'lower' ? f.v : ps[1] - f.v;
+    return (lr === 'middle' ? 'middle of the ' + ax[0] : lr + ' end') + ', ' + ud + ' — ' +
+      f1(du) + ' mm ' + fromL + ', ' + f1(dv) + ' mm ' + fromE;
+  }
+
+  // What the server made of hole k: "M4 countersunk · cut ⌀ 4.7 mm · from the top · moved 0.3 mm".
+  function resultText(ctx, k, id){
+    var s = id != null ? (ctx.v.hole_spec || {})[id] : null;
+    if(s && SIZED[s.type] && !GUESS[s.type] && !s.size) return 'pick the screw size — cut as traced until then';
     var f = feature(ctx.info(), ctx.featRole, ctx.src, k);
     if(!f) return '';
     var bits = [];
     if(f.type && f.label) bits.push(f.label + (f.suggested ? ' (size picked for you)' : ''));
     if(f.d_cut > 0 && f.type) bits.push('cut ⌀ ' + f2(f.d_cut) + ' mm');
+    var fw = fromWords(ctx, s && s.type === f.type ? s : f);
+    if(fw && f.type) bits.push(fw);
     if(f.boss) bits.push('with a boss');
     if(f.moved_mm >= 0.05) bits.push('moved ' + f1(f.moved_mm) + ' mm by the spacing');
     if(f.cut === false) bits.push('outside the part — not cut');
     return bits.join(' · ');
+  }
+
+  // The size nearest the trace, in plain words: "the traced hole is 2.6 mm bigger than this one".
+  function diffWords(d, row, type){
+    if(!(d > 0) || !row) return '';
+    var c = [['hole', row.d]];
+    if((type === 'countersink' || type === 'counterbore') && row.head_d > 0) c.push(['head', row.head_d]);
+    var best = null;
+    c.forEach(function(x){ if(!best || Math.abs(d - x[1]) < Math.abs(d - best[1])) best = x; });
+    var diff = d - best[1], what = type === 'pin' ? 'this pin' : best[0] === 'head' ? 'this size\'s head (' + f1(best[1]) + ' mm)' : 'this size\'s hole (' + f1(best[1]) + ' mm)';
+    if(Math.abs(diff) < 0.1) return 'the traced hole matches ' + what;
+    return 'the traced hole is ' + f1(Math.abs(diff)) + ' mm ' + (diff > 0 ? 'bigger' : 'smaller') + ' than ' + what;
+  }
+  // "Traced hole is 8.4 mm (fits M8)": the biggest screw that passes through the trace. A metric
+  // screw's thread is its M number, so 0.2 mm under the trace is enough to go through (8.4 mm is
+  // ISO 273's fine clearance for M8). The old rule (clearance hole <= trace) called 8.41 mm a
+  // 5/16" hole on a metric car part. Imperial sizes only when the job is in inches.
+  function screwFor(d){
+    if(!(d > 0)) return null;
+    var best = null, inch = inchJob();
+    rows('clearance').forEach(function(r){
+      var m = String(r.size).match(/^M([\d.]+)$/);
+      if(inch ? m : !m) return;
+      var ok = m ? parseFloat(m[1]) <= d - 0.2 : r.d <= d + 0.2;
+      if(ok && (!best || r.d > best.d)) best = r;
+    });
+    return best;
+  }
+  function sizeText(type, r){
+    var name = type === 'pin' && /^[\d.]+$/.test(r.size) ? r.size + ' mm' : r.size;
+    return name + ' · ⌀' + f1(r.d) + (r.head_d ? ' · head ' + f1(r.head_d) : '');
   }
 
   function holeRow(ctx, k, id, n){
@@ -320,16 +419,24 @@
     var row = document.createElement('div');
     row.setAttribute('data-hole', String(k)); row.setAttribute('data-hole-id', id);
     row.style.cssText = 'border-top:1px solid #1d2a32;padding:6px 0 4px;' + (lastEdited[ctx.role] === id && n > 1 ? 'background:rgba(0,212,255,.04);' : '');
+    // While a row is being edited its hole lights up on the small map above.
+    row.addEventListener('focusin', function(){ if(mapHi[ctx.role] !== k){ mapHi[ctx.role] = k; drawMap(ctx.role); } });
     var d = measure(v, k, info, ctx.featRole, ctx.src);
     var head = document.createElement('div');
-    head.style.cssText = 'font-size:12.5px;color:#cde;margin-bottom:4px;display:flex;flex-wrap:wrap;gap:4px 10px;align-items:baseline;';
+    head.style.cssText = 'font-size:12.5px;color:#cde;margin-bottom:4px;display:flex;flex-wrap:wrap;gap:2px 10px;align-items:baseline;';
     head.innerHTML = '<b style="display:inline-block;min-width:22px;text-align:center;border-radius:11px;background:#1b3440;color:#9fe6c2;">' +
       (ctx.src === 'pattern' ? 'P' : '') + (k + 1) + '</b>' +
       '<span data-meas="' + k + '">' + (d ? '⌀ ' + f2(d) + ' mm traced' : 'not a closed ring') + '</span>' +
-      '<span data-result="' + k + '" style="color:#9fd3ff;font-size:12px;">' + esc(resultText(ctx, k)) + '</span>';
+      '<span data-where="' + k + '" style="color:#9fb2bb;font-size:12px;">' + esc(whereText(ctx, k)) + '</span>' +
+      '<span data-result="' + k + '" style="color:#9fd3ff;font-size:12px;flex-basis:100%;">' + esc(resultText(ctx, k, id)) + '</span>';
     row.appendChild(head);
     var ctl = document.createElement('div'); ctl.style.cssText = 'display:flex;flex-wrap:wrap;gap:6px;align-items:flex-end;';
     row.appendChild(ctl);
+    // The size and fit notes go on lines of their own under the boxes, not inside a box's
+    // label: hanging under one box they pushed it up, so on a 1366 px screen 'Pin size' sat
+    // above 'Type' and the boxes of a row did not line up.
+    var notes = document.createElement('div'); notes.setAttribute('data-hole-notes', String(k));
+    notes.style.cssText = 'display:flex;flex-direction:column;gap:2px;margin-top:3px;';
     var fmsg = document.createElement('div'); fmsg.setAttribute('data-hole-msg', String(k));
     fmsg.style.cssText = 'font-size:12px;color:#f0b9a6;';
     // A number field's value, or false (and a message, the field put back) when out of range.
@@ -351,40 +458,67 @@
       var t = tSel.value;
       if(!t){ delete store[id]; v.hole_spec = store; commit(true); return; }
       var old = store[id] || {};
+      // An insert goes in from a cover's underside (the top is the show face); everything else
+      // starts on the photo's face as before. A nut keeps 'near': its trap is then underneath.
+      var hollowTop = ctx.featRole === 'top' && typeof ctx.hollow === 'function' && ctx.hollow();
+      var from = old.type ? (old.from || 'near') : (t === 'insert' && hollowTop ? 'far' : 'near');
       var ns = { type: t, size: null, d_mm: TYPED_D[t] ? (old.d_mm || null) : null, depth_mm: old.depth_mm || null,
-                 from: old.from || 'near', slot: old.slot || null, boss: old.boss == null ? null : old.boss, c: centre(v, k) };
-      if(SIZED[t]){ var nb = nearest(t, d); if(nb) ns.size = nb.size; }
+                 from: from, slot: old.slot || null, boss: old.boss == null ? null : old.boss, c: centre(v, k) };
+      if(t === 'pin') ns.fit = old.fit || 'snug';
+      if(GUESS[t]){ var nb = nearest(t, d); if(nb) ns.size = nb.size; }
       store[id] = ns; v.hole_spec = store;
       commit(true);
     };
-    if(!type) return row;
-    // Size: the table's sizes for the type, nearest the traced hole first marked.
+    if(!type){ row.appendChild(fmsg); return row; }
+    row.appendChild(notes);
+    // Size: the table's sizes for the type, short enough for a 390 px screen; how the trace
+    // compares goes on a line of its own under it.
     if(SIZED[type]){
-      var nb = nearest(type, d), opts = [['', _table ? 'Pick a size' : 'Loading sizes…']];
-      rows(type).forEach(function(r){
-        var txt = r.size + ' (⌀ ' + f2(r.d) + (r.head_d ? ', head ' + f2(r.head_d) : '') + ')';
-        if(nb && nb.size === r.size) txt += ' · nearest, ' + signed(nb.diff) + ' mm' + (nb.match === 'head' ? ' on the head' : '');
-        opts.push([r.size, txt]);
-      });
+      var ph = !_table ? 'Loading sizes…' : GUESS[type] ? 'Pick a size' : 'Pick the screw size';
+      var opts = [['', ph]];
+      rows(type).forEach(function(r){ opts.push([r.size, sizeText(type, r)]); });
       if(s.size && !rows(type).some(function(r){ return r.size === s.size; })) opts.push([s.size, s.size]);
       var zSel = select(opts, s.size || '', { 'data-f': 'size', 'aria-label': 'Hole ' + (k + 1) + ' size' });
-      zSel.style.maxWidth = '260px';
+      zSel.style.width = '210px';
       zSel.onchange = function(){ s.size = zSel.value || null; commit(true); };
-      ctl.appendChild(labelled('Size', zSel));
+      var zl = labelled(type === 'pin' ? 'Pin size' : type === 'trim' ? 'Clip size' : 'Size', zSel);
+      var cur = rows(type).filter(function(r){ return r.size === s.size; })[0];
+      var note = document.createElement('span'); note.setAttribute('data-size-note', String(k)); note.style.cssText = HINT + 'max-width:240px;';
+      if(GUESS[type]){
+        // nearest() prefers the job's own system within 1 mm, so for a traced 8.67 mm hole it
+        // offers M8 ⌀9.0 though 5/16" ⌀8.4 is nearer. Say so instead of calling M8 "nearest".
+        var nb = nearest(type, d), any = nearestIn(type, d, null);
+        var own = nb && any && nb.size !== any.size;
+        var lead = nb && cur && nb.size === cur.size
+          ? (own ? (inchJob() ? 'inch' : 'metric') + ' size closest to the traced ' : 'nearest to the traced ') + f2(d) + ' mm: ' : '';
+        var also = own && cur && nb.size === cur.size ? ' (nearest of all: ' + any.size + ' ⌀' + f1(any.d) + ')' : '';
+        note.textContent = d ? lead + (cur ? diffWords(d, cur, type) : '') + also : '';
+      }else{
+        var sc = screwFor(d);
+        var made = cur && d && cur.d < d - 0.1 ? 'smaller' : cur && d && cur.d > d + 0.1 ? 'bigger' : '';
+        note.textContent = d ? 'Traced hole is ' + f1(d) + ' mm' + (sc ? ' (fits ' + sc.size + ')' : '') +
+          (cur && sc && cur.size !== sc.size ? '; you chose ' + cur.size + (made ? ' — the hole will be made ' + made : '') : '') : '';
+      }
+      if(note.textContent) notes.appendChild(note);
+      ctl.appendChild(zl);
     }
     if(TYPED_D[type]){
-      var dIn = numIn(s.d_mm, d ? f2(d) : 'traced', { 'data-f': 'd_mm', 'aria-label': 'Hole ' + (k + 1) + ' diameter from calipers (mm)' });
+      var dl = type === 'pin' ? 'Pin ⌀ from calipers (mm)' : '⌀ calipers (mm)';
+      var dIn = numIn(s.d_mm, type === 'pin' ? 'from size' : d ? f2(d) : 'traced', { 'data-f': 'd_mm', 'aria-label': 'Hole ' + (k + 1) + ' ' + dl });
       dIn.onchange = function(){ var x = checked(dIn, 'd_mm', s.d_mm); if(x === false) return; s.d_mm = x; commit(false); };
-      ctl.appendChild(labelled('⌀ calipers (mm)', dIn));
+      ctl.appendChild(labelled(dl, dIn));
     }
-    var depIn = numIn(s.depth_mm, 'through', { 'data-f': 'depth_mm', 'aria-label': 'Hole ' + (k + 1) + ' depth (mm)' });
+    if(type === 'pin') ctl.appendChild(fitField(ctx, k, s, commit, notes));
+    // An insert is never cut through: the server stops it at the table's depth (the insert's
+    // length and a little more), so the empty field says that instead of "through".
+    var insRow = type === 'insert' ? rows('insert').filter(function(r){ return r.size === s.size; })[0] : null;
+    var depPh = type === 'insert' ? (insRow && insRow.depth ? f1(insRow.depth) + ' blind' : 'blind') : 'through';
+    var depIn = numIn(s.depth_mm, depPh, { 'data-f': 'depth_mm', 'aria-label': 'Hole ' + (k + 1) + ' depth (mm)' });
     depIn.onchange = function(){ var x = checked(depIn, 'depth_mm', s.depth_mm); if(x === false) return; s.depth_mm = x; commit(false); };
     ctl.appendChild(labelled('Depth (mm)', depIn));
-    var frSel = select([['near', 'this face'], ['far', 'far face']], s.from || 'near', { 'data-f': 'from', 'aria-label': 'Hole ' + (k + 1) + ' starts from' });
-    frSel.title = 'This face: the face the photo looked at';
-    frSel.onchange = function(){ s.from = frSel.value; commit(false); };
-    ctl.appendChild(labelled('From', frSel));
     var ax = AXES_UV[ctx.featRole] || ['across', 'up'];
+    // A slot lets a screw slide to line up; an insert or a pin has to sit exactly where it is.
+    if(type !== 'insert' && type !== 'pin'){
     var slSel = select([['', 'no slot'], ['u', 'along the ' + ax[0]], ['v', 'along the ' + ax[1]]], s.slot ? s.slot.dir : '',
                        { 'data-f': 'slot', 'aria-label': 'Hole ' + (k + 1) + ' slot' });
     slSel.onchange = function(){
@@ -396,16 +530,107 @@
     if(s.slot){
       var trIn = numIn(s.slot.travel_mm, '2', { 'data-f': 'travel', 'aria-label': 'Hole ' + (k + 1) + ' slot travel (mm)' });
       trIn.onchange = function(){ var t = checked(trIn, 'travel', s.slot.travel_mm); if(t === false) return; if(t) s.slot.travel_mm = t; else s.slot = null; commit(!t); };
-      ctl.appendChild(labelled('Travel (mm)', trIn));
+      ctl.appendChild(labelled('Slot travel, total (mm)', trIn));
     }
-    var bSel = select([['', 'auto'], ['on', 'on'], ['off', 'off']], s.boss === true ? 'on' : s.boss === false ? 'off' : '',
-                      { 'data-f': 'boss', 'aria-label': 'Hole ' + (k + 1) + ' boss' });
-    bSel.title = 'A thicker ring of plastic round the hole. Auto: on a hollow part, for screws, inserts and nut traps';
+    }
+    // Starts on and Boss after Depth and Slot: short pairs that share a line on a 390 px phone
+    // (the legend above the list says what each means).
+    if(type !== 'plain' && type !== 'trim' && type !== 'pin'){
+      var fw = faces(ctx.featRole);
+      var frSel = select([['near', fw.nearLong], ['far', fw.farLong]], s.from || 'near',
+                         { 'data-f': 'from', 'aria-label': 'Hole ' + (k + 1) + (type === 'nut' ? ' screw goes in from' : ' starts on') });
+      frSel.onchange = function(){ s.from = frSel.value; commit(true); };
+      ctl.appendChild(labelled(type === 'nut' ? 'Screw goes in from' : 'Starts on', frSel));
+    }
+    var bSel = select([['', 'auto'], ['on', 'yes'], ['off', 'no']], s.boss === true ? 'on' : s.boss === false ? 'off' : '',
+                      { 'data-f': 'boss', 'aria-label': 'Hole ' + (k + 1) + ' boss: a thick ring of plastic round the hole' });
     bSel.onchange = function(){ s.boss = bSel.value === 'on' ? true : bSel.value === 'off' ? false : null; commit(false); };
-    ctl.appendChild(labelled('Boss', bSel));
+    ctl.appendChild(labelled('Boss (ring round it)', bSel));
     row.appendChild(fmsg);
     return row;
   }
+
+  // A pin hole's fit: the hole is the pin plus the printer's slip / snug / press offset. The
+  // numbers are the active profile's, or the built-in Default's guess, and the row says which.
+  function fitField(ctx, k, s, commit, notes){
+    var F = window.CalibFit, fits = (F && F.pinFits) ? F.pinFits() : { slip_mm: 0.4, snug_mm: 0.2, press_mm: 0 };
+    var measured = !!(F && F.measured && F.measured());
+    var words = (_table && _table.fits && _table.fits.pin && _table.fits.pin.words) || {};
+    var fit = FIT_FIELD[s.fit] ? s.fit : 'snug';
+    var fSel = select(FITS, fit, { 'data-f': 'fit', 'aria-label': 'Hole ' + (k + 1) + ' pin fit' });
+    var wrap = labelled('How it goes in', fSel);
+    // No profile at all (no server): nothing to cut a fit with, so the choice is off.
+    if(!F){ fSel.disabled = true; fSel.style.opacity = '0.5'; }
+    fSel.onchange = function(){ s.fit = fSel.value; commit(true); };
+    var h = document.createElement('span'); h.setAttribute('data-fit-note', String(k)); h.style.cssText = HINT + 'max-width:260px;';
+    h.textContent = (words[fit] ? 'It ' + words[fit] + '. ' : '') + 'Hole = pin + ' + f2(fits[FIT_FIELD[fit]]) + ' mm.';
+    (notes || wrap).appendChild(h);
+    if(!measured){
+      var m = document.createElement('span'); m.setAttribute('data-fit-default', String(k)); m.style.cssText = HINT + 'color:#e6c98a;max-width:260px;';
+      m.textContent = 'Using the built-in Default fits (slip ' + f2(fits.slip_mm) + ', snug ' + f2(fits.snug_mm) + ', press ' +
+        f2(fits.press_mm) + ' mm), not your printer\'s. ';
+      if(F && typeof F.open === 'function'){
+        var a = document.createElement('button'); a.type = 'button'; a.setAttribute('data-act', 'fit-setup');
+        a.textContent = '🎯 Measure your printer';
+        a.style.cssText = 'background:none;border:none;padding:10px 0;min-height:40px;color:#7fd8ef;text-decoration:underline;cursor:pointer;font:600 12px Segoe UI,system-ui,sans-serif;';
+        a.onclick = function(e){ e.preventDefault(); F.open('coupon'); };
+        m.appendChild(a);
+      }
+      (notes || wrap).appendChild(m);
+    }
+    return wrap;
+  }
+
+  // The view's outline and its numbered holes, small, at the top of the section: the full
+  // drawing is screens further down and, on a 900 mm part, its numbers cover the holes.
+  function drawMap(role){
+    var sct = sections[role]; if(!sct || !sct.el) return;
+    var host = sct.el.querySelector('[data-holes-map]'); if(!host) return;
+    var ctx = sct.ctx, info = ctx.info(), shp = typeof ctx.shape === 'function' ? ctx.shape() : null;
+    var ps = panelSize(info, ctx.featRole);
+    var fs = ((info && info.features) || []).filter(function(f){ return f.role === ctx.featRole && isFinite(f.u) && isFinite(f.v); });
+    if(!ps || !fs.length){ host.innerHTML = ''; host.style.display = 'none'; return; }
+    host.style.display = '';
+    var W = Math.max(1, ps[0]), Hh = Math.max(1, ps[1]), pad = 0.04 * Math.max(W, Hh);
+    var vb = [-pad, -pad, W + 2 * pad, Hh + 2 * pad];
+    var px = 340 / vb[2], r0 = 5 / px, fsz = 11 / px;           // label sizes in screen px, whatever the part's size
+    var out = ['<svg xmlns="http://www.w3.org/2000/svg" viewBox="' + vb.map(function(x){ return x.toFixed(2); }).join(' ') +
+      '" style="display:block;width:100%;max-height:150px;" preserveAspectRatio="xMidYMid meet">'];
+    var polys = (shp && shp.result) || (shp && shp.outline ? [shp.outline] : []);
+    if(polys.length){
+      out.push('<path d="' + polys.map(function(poly){
+        return (poly || []).map(function(q, i){ return (i ? 'L' : 'M') + q[0].toFixed(2) + ' ' + (Hh - q[1]).toFixed(2); }).join(' ') + ' Z';
+      }).join(' ') + '" fill="#23353f" fill-rule="evenodd" stroke="#6e8c99" stroke-width="' + (1 / px).toFixed(3) + '"/>');
+    }else{
+      out.push('<rect x="0" y="0" width="' + W.toFixed(2) + '" height="' + Hh.toFixed(2) + '" fill="#23353f" stroke="#6e8c99" stroke-width="' + (1 / px).toFixed(3) + '"/>');
+    }
+    fs.forEach(function(f){
+      var mine = f.src === ctx.src, hi = mine && mapHi[role] === f.i;
+      var x = f.u, y = Hh - f.v, r = Math.max(r0 * 0.5, (Number(f.d_cut) || 0) / 2);
+      var col = f.src === 'pattern' ? '#c39bff' : '#9fe6c2';
+      out.push('<g data-map-hole="' + f.src + ':' + f.i + '"' + (hi ? ' data-hi="1"' : '') + ' opacity="' + (mine ? 1 : 0.45) + '">' +
+        '<circle cx="' + x.toFixed(2) + '" cy="' + y.toFixed(2) + '" r="' + (hi ? Math.max(r, r0 * 1.6) : r).toFixed(2) + '" fill="' +
+        (hi ? '#00d4ff' : '#0b1013') + '" stroke="' + (hi ? '#00d4ff' : col) + '" stroke-width="' + (1.4 / px).toFixed(3) + '"/>' +
+        '<text x="' + (x + r + 2 / px).toFixed(2) + '" y="' + (y - r - 1 / px).toFixed(2) + '" fill="' + (hi ? '#00d4ff' : col) +
+        '" font-size="' + fsz.toFixed(2) + '" font-weight="700" font-family="Segoe UI,system-ui,sans-serif">' +
+        (f.src === 'pattern' ? 'P' : '') + (f.i + 1) + '</text></g>');
+    });
+    out.push('</svg>');
+    host.innerHTML = out.join('');
+  }
+
+  // Hole spacing ------------------------------------------------------------------------------
+  // The photo's distance between holes a and b, in mm: the server's (after the views' fits),
+  // else the trace's.
+  function photoDist(ctx, a, b){
+    var info = ctx.info(), fa = feature(info, ctx.featRole, ctx.src, a), fb = feature(info, ctx.featRole, ctx.src, b);
+    if(fa && fb && isFinite(fa.u) && isFinite(fb.u) && !(fa.moved_mm > 0.01) && !(fb.moved_mm > 0.01)) return Math.hypot(fa.u - fb.u, fa.v - fb.v);
+    var ca = centre(ctx.v, a), cb = centre(ctx.v, b);
+    return (ca && cb) ? Math.hypot(ca[0] - cb[0], ca[1] - cb[1]) * unitMM(ctx.v) : null;
+  }
+  // A typed spacing this far off the photo is more likely a typo than a measurement: 5000 for
+  // a 780 mm pair moved the holes 2110 mm, off the part, and nothing was cut.
+  function typo(mm, photo){ return photo > 0 && (Math.abs(mm - photo) > 20 || Math.abs(mm / photo - 1) > 0.15); }
 
   function pinBlock(ctx, keys){
     var v = ctx.v, info = ctx.info();
@@ -415,7 +640,7 @@
     t.style.cssText = 'font-weight:600;font-size:12.5px;color:#cde;';
     box.appendChild(t);
     var hint = document.createElement('div');
-    hint.style.cssText = 'font-size:11.5px;color:#7f9aa5;margin:2px 0 4px;';
+    hint.style.cssText = HINT + 'margin:2px 0 4px;';
     hint.textContent = 'Type a centre-to-centre distance you measured: the holes move to match it.';
     box.appendChild(hint);
     var at = {}; keys.forEach(function(id, k){ at[id] = k; });
@@ -424,18 +649,14 @@
       var line = document.createElement('div'); line.setAttribute('data-pin', String(pi));
       line.style.cssText = 'display:flex;flex-wrap:wrap;gap:4px 10px;align-items:center;font-size:12.5px;color:#cde;padding:2px 0;';
       var a = at[p.a], b = at[p.b], txt;
-      if(a == null || b == null){
-        txt = 'A hole of this distance is gone (' + f1(p.mm) + ' mm) — not used';
-      }else{
-        var ca = centre(v, a), cb = centre(v, b), traced = (ca && cb) ? Math.hypot(ca[0] - cb[0], ca[1] - cb[1]) * unitMM(v) : null;
-        txt = 'Holes ' + pre + (a + 1) + ' ↔ ' + pre + (b + 1) + ': ' + f2(p.mm) + ' mm (' + (p.src || 'typed') + ')' +
-              (traced ? ' · traced ' + f2(traced) + ' mm' : '');
-      }
+      if(a == null || b == null) txt = 'A hole of this distance is gone (' + f1(p.mm) + ' mm) — not used';
+      else txt = 'Holes ' + pre + (a + 1) + ' ↔ ' + pre + (b + 1) + ' (' + (p.src || 'typed') + '):';
       var sp = document.createElement('span'); sp.textContent = txt; line.appendChild(sp);
       var res = document.createElement('span'); res.setAttribute('data-pin-after', String(pi));
-      if(a != null && b != null){ res.setAttribute('data-a', String(a)); res.setAttribute('data-b', String(b)); }
-      res.style.cssText = 'color:#9fd3ff;';
-      res.textContent = pinResult(ctx, a, b, info);
+      if(a != null && b != null){ res.setAttribute('data-a', String(a)); res.setAttribute('data-b', String(b)); res.setAttribute('data-mm', String(p.mm)); }
+      var pr = pinResult(ctx, a, b, info, p.mm);
+      res.style.cssText = 'color:' + (pr.bad ? '#f3c969' : '#9fd3ff') + ';';
+      res.textContent = pr.text;
       line.appendChild(res);
       var x = document.createElement('button'); x.type = 'button'; x.textContent = '✕';
       x.setAttribute('aria-label', 'Remove this distance'); x.style.cssText = BTN + 'min-width:40px;padding:2px 8px;';
@@ -458,57 +679,122 @@
     var aSel = select(holeOpts, dr.a, { 'data-pin-f': 'a', 'aria-label': 'First hole' });
     var bSel = select(holeOpts, dr.b, { 'data-pin-f': 'b', 'aria-label': 'Second hole' });
     var mmIn = document.createElement('input'); mmIn.type = 'text'; mmIn.inputMode = 'decimal'; mmIn.value = dr.mm || '';
-    mmIn.placeholder = '52.4 or 2.06 in'; mmIn.setAttribute('data-pin-f', 'mm'); mmIn.setAttribute('aria-label', 'Distance between the hole centres in mm');
+    mmIn.placeholder = 'mm'; mmIn.setAttribute('data-pin-f', 'mm'); mmIn.setAttribute('aria-label', 'Distance between the hole centres in mm');
     mmIn.style.cssText = CTL + 'width:120px;';
     var sSel = select(PIN_SRC, dr.src || 'calipers', { 'data-pin-f': 'src', 'aria-label': 'Measured with' });
-    aSel.addEventListener('change', function(){ dr.a = aSel.value; });
-    bSel.addEventListener('change', function(){ dr.b = bSel.value; });
+    var asked = null;                                    // the typed value the typo question was answered for
+    function photoNow(){ var a = +aSel.value, b = +bSel.value; return a === b ? null : photoDist(ctx, a, b); }
+    // The placeholder is the pair's spacing on the photo now ("52.1 now"), so it is plain what
+    // to measure and what the number will replace; a fixed "52.4" example never changed.
+    function echoPhoto(){
+      var ph = photoNow();
+      phl.textContent = ph ? 'The photo shows ' + f1(ph) + ' mm between these holes.' : '';
+      mmIn.placeholder = ph ? f1(ph) + ' now' : 'mm';
+    }
+    aSel.addEventListener('change', function(){ dr.a = aSel.value; asked = null; echoPhoto(); });
+    bSel.addEventListener('change', function(){ dr.b = bSel.value; asked = null; echoPhoto(); });
     sSel.addEventListener('change', function(){ dr.src = sSel.value; });
     // Typed with a unit: shown back in mm, so "2.06 in" is seen to be 52.32 mm before Add.
     function echo(){
       var t = String(mmIn.value || '').trim(), mm = parseLen(t);
       msg.textContent = (mm > 0 && /[a-z"]\s*$/i.test(t) && !/mm\s*$/i.test(t)) ? '= ' + f2(mm) + ' mm' : '';
     }
-    mmIn.addEventListener('input', function(){ dr.mm = mmIn.value; echo(); });
+    mmIn.addEventListener('input', function(){ dr.mm = mmIn.value; asked = null; echo(); });
     var go = document.createElement('button'); go.type = 'button'; go.textContent = 'Add'; go.setAttribute('data-pin-f', 'add');
     go.style.cssText = BTN;
     var msg = document.createElement('div'); msg.style.cssText = 'font-size:12px;color:#f0b9a6;flex-basis:100%;';
-    function addPin(){
+    var phl = document.createElement('div'); phl.setAttribute('data-pin-photo', ctx.role); phl.style.cssText = HINT + 'flex-basis:100%;';
+    function addPin(force){
       var a = +aSel.value, b = +bSel.value, mm = parseLen(mmIn.value);
       if(a === b){ msg.textContent = 'Pick two different holes.'; return; }
       if(!(mm > 0)){ msg.textContent = 'Type the distance as a number, like 52.4, 5.24 cm or 2.06 in.'; return; }
       if(!inRange('pin', mm)){ msg.textContent = rangeMsg('pin'); return; }
+      var ph = photoDist(ctx, a, b);
+      if(!force && asked !== mm && typo(mm, ph)){
+        // Asked before the holes move, in the same place as the number.
+        msg.innerHTML = '';
+        msg.setAttribute('data-pin-typo', '1');
+        msg.appendChild(document.createTextNode('You typed ' + f1(mm) + ' mm; the photo shows ' + f1(ph) + ' mm between holes ' +
+          pre + (a + 1) + ' and ' + pre + (b + 1) + '. A typo? '));
+        var fix = document.createElement('button'); fix.type = 'button'; fix.textContent = 'Fix it'; fix.setAttribute('data-pin-f', 'fix');
+        fix.style.cssText = BTN + 'margin:2px 6px 2px 0;';
+        fix.onclick = function(){ msg.textContent = ''; msg.removeAttribute('data-pin-typo'); try{ mmIn.focus(); mmIn.select(); }catch(e){} };
+        var use = document.createElement('button'); use.type = 'button'; use.textContent = 'Use ' + f1(mm) + ' mm'; use.setAttribute('data-pin-f', 'use');
+        use.style.cssText = BTN;
+        use.onclick = function(){ asked = mm; addPin(true); };
+        msg.append(fix, use);
+        return;
+      }
+      msg.removeAttribute('data-pin-typo');
       var ka = keys[a], kb = keys[b], src = sSel.value;
       v.pins = (v.pins || []).filter(function(p){ return !((p.a === ka && p.b === kb) || (p.a === kb && p.b === ka)); });
       if(v.pins.length >= MAX_PINS){ msg.textContent = 'That is the most distances one view can take.'; return; }
       v.pins.push({ a: ka, b: kb, mm: Math.round(mm * 1000) / 1000, src: src, ca: centre(v, a), cb: centre(v, b) });
-      log('pin_set', { role: ctx.role, mm: Math.round(mm * 1000) / 1000, src: src });
+      log('pin_set', { role: ctx.role, mm: Math.round(mm * 1000) / 1000, src: src, photo_mm: ph ? Math.round(ph * 10) / 10 : null, forced: !!force });
       dr.mm = '';
+      // On to the next pair (1→2 then 2→3): typing the next spacing used to re-set the same pair.
+      if(keys.length > 2){ dr.a = String(b); dr.b = String((b + 1) % keys.length); if(dr.b === dr.a) dr.b = String((b + 2) % keys.length); }
       ctx.save(); ctx.preview(); rerenderSection(ctx.role);
     }
-    go.onclick = addPin;
-    mmIn.addEventListener('keydown', function(e){ if(e.key === 'Enter'){ e.preventDefault(); addPin(); } });
-    add.append(labelled('Hole', aSel), labelled('to hole', bSel), labelled('Distance (mm)', mmIn), labelled('Measured with', sSel), go, msg);
+    go.onclick = function(){ addPin(false); };
+    mmIn.addEventListener('keydown', function(e){ if(e.key === 'Enter'){ e.preventDefault(); addPin(false); } });
+    add.append(labelled('Hole', aSel), labelled('to hole', bSel), labelled('Distance (mm)', mmIn), labelled('Measured with', sSel), go, phl, msg);
     box.appendChild(add);
-    echo();
+    echo(); echoPhoto();
     return box;
   }
-  function pinResult(ctx, a, b, info){
-    if(a == null || b == null) return '';
-    var ps = (info && info.pins) || [];
+  // One number for the photo and one for the result, and ⚠ (not ✓) with the reason on the
+  // same line when a hole moved far or left the part: "Photo 779.6 mm → 780.0 mm (holes
+  // moved 0.2 mm) ✓". Returns {text, bad}.
+  function pinResult(ctx, a, b, info, mmTyped){
+    if(a == null || b == null) return { text: '', bad: false };
+    var ps = (info && info.pins) || [], pre = ctx.src === 'pattern' ? 'P' : '';
     for(var i = 0; i < ps.length; i++){
       var p = ps[i];
       if(p.role !== ctx.featRole || (p.src || 'view') !== ctx.src) continue;
-      if((p.a === a && p.b === b) || (p.a === b && p.b === a)){
-        return '→ before ' + f2(p.before_mm) + ', after ' + f2(p.after_mm) + ' mm' + (Math.abs(p.after_mm - p.mm) > 0.3 ? ' ⚠' : ' ✓');
-      }
+      if(!((p.a === a && p.b === b) || (p.a === b && p.b === a))) continue;
+      var fa = feature(info, ctx.featRole, ctx.src, a), fb = feature(info, ctx.featRole, ctx.src, b);
+      var mv = Math.max(fa ? Number(fa.moved_mm) || 0 : 0, fb ? Number(fb.moved_mm) || 0 : 0);
+      var off = [[fa, a], [fb, b]].filter(function(x){ return x[0] && x[0].cut === false; }).map(function(x){ return pre + (x[1] + 1); });
+      var txt = 'photo ' + f1(p.before_mm) + ' mm → ' + f1(p.after_mm) + ' mm' + (mv >= 0.05 ? ' (holes moved ' + f1(mv) + ' mm)' : '');
+      var want = mmTyped != null ? Number(mmTyped) : Number(p.mm);
+      if(off.length) return { text: txt + ' ⚠ ' + (off.length > 1 ? 'holes ' + off.join(' and ') + ' are' : 'hole ' + off[0] + ' is') +
+        ' now off the part, so ' + (off.length > 1 ? 'they are' : 'it is') + ' not cut — check the number', bad: true };
+      if(mv > 2) return { text: txt + ' ⚠ a hole moved ' + f1(mv) + ' mm — check the number and the trace', bad: true };
+      if(Math.abs(p.after_mm - want) > 0.3) return { text: txt + ' ⚠ ' + f1(want) + ' mm could not be met: the distances disagree', bad: true };
+      return { text: txt + ' ✓', bad: false };
     }
-    return '';
+    return { text: '', bad: false };
   }
   // The server's warnings about this view's holes ("The Top view's hole 2 …").
   function warnText(ctx){
     var ws = ((ctx.info() || {}).warnings || []).filter(function(w){ return String(w).indexOf('The ' + ctx.name + "'s") === 0; });
-    return ws.map(function(w){ return '⚠️ ' + w; }).join('\n');
+    var out = ws.map(function(w){ return '⚠️ ' + w; });
+    if(ctx.src === 'pattern') overlaps(ctx.info()).forEach(function(o){ out.push('⚠️ ' + o.text); });
+    return out.join('\n');
+  }
+  // Hole pattern holes that land on one of the target view's own holes. Both are cut, and the
+  // pattern's (usually plain, ~10 mm) cut wipes out the view hole's insert or countersink at the
+  // same spot, which nothing said. [{p: pattern hole index, h: view hole index, mm, text}]
+  function overlaps(info){
+    var fs = (info && info.features) || [], out = [];
+    fs.forEach(function(pf){
+      if(pf.src !== 'pattern' || !isFinite(pf.u)) return;
+      var best = null;
+      fs.forEach(function(vf){
+        if(vf.src !== 'view' || vf.role !== pf.role || !isFinite(vf.u)) return;
+        var dd = Math.hypot(pf.u - vf.u, pf.v - vf.v);
+        var lim = Math.max(3, (Number(vf.d_cut) || 0) / 2, (Number(pf.d_cut) || 0) / 2);
+        if(dd <= lim && (!best || dd < best.mm)) best = { p: pf.i, h: vf.i, mm: dd, pf: pf, vf: vf };
+      });
+      if(!best) return;
+      var vt = best.vf.type ? best.vf.label : 'a traced hole', pt = best.pf.type ? best.pf.label : 'a plain ⌀ ' + f1(best.pf.d_cut) + ' mm hole';
+      best.text = 'P' + (best.p + 1) + ' lands on the ' + (best.pf.role.charAt(0).toUpperCase() + best.pf.role.slice(1)) + '\'s hole ' + (best.h + 1) +
+        ' (' + f1(best.mm) + ' mm apart): both are cut, so ' + pt + ' is cut over ' + vt + '. Give P' + (best.p + 1) +
+        ' the same type, or switch one view\'s holes off.';
+      out.push(best);
+    });
+    return out;
   }
 
   function section(ctx){
@@ -516,17 +802,20 @@
     if(!_table && !_loading) loadTable().then(function(t){ if(t) Object.keys(sections).forEach(rerenderSection); });
     var det = document.createElement('details'); det.id = 'cal-part-holes-' + role; det.setAttribute('data-holes-role', role);
     det.style.cssText = 'margin:-2px 0 8px 10px;padding:4px 9px;border:1px solid #1d2a32;border-radius:9px;font-size:12.5px;color:#9fb2bb;max-width:100%;box-sizing:border-box;';
-    if(openState[role]) det.open = true;
-    det.addEventListener('toggle', function(){ openState[role] = det.open; });
-    var sum = document.createElement('summary');
     var typed = (specsFor(v) || []).filter(Boolean).length, np = (pinsFor(v) || []).length;
-    sum.textContent = '🔩 Holes (' + n + ')' + (typed ? ' · ' + typed + ' sized' : '') + (np ? ' · ' + np + ' spacing' + (np === 1 ? '' : 's') : '');
-    sum.style.cssText = 'cursor:pointer;min-height:36px;line-height:36px;color:#cde;font-weight:600;';
+    var unset = v.no_holes ? 0 : Math.max(0, n - typed);
+    // Open by itself while a hole has no type yet: that is the step that makes it fit.
+    if(openState[role] || (openState[role] == null && unset > 0)) det.open = true;
+    det.addEventListener('toggle', function(){ openState[role] = det.open; if(det.open) drawMap(role); });
+    var sum = document.createElement('summary');
+    sum.textContent = '🔩 Holes (' + n + ')' + (unset ? ' — ' + unset + ' not set' : '') + (typed ? ' · ' + typed + ' sized' : '') +
+      (np ? ' · ' + np + ' spacing' + (np === 1 ? '' : 's') : '');
+    sum.style.cssText = 'cursor:pointer;min-height:44px;line-height:44px;color:#cde;font-weight:600;';
     det.appendChild(sum);
     sections[role] = { el: det, ctx: ctx };
     if(!n){
       var none = document.createElement('div'); none.style.cssText = 'padding:4px 0 6px;';
-      none.textContent = 'No holes traced inside this outline. Trace them on its photo (circle tool, or trace them as outlines).';
+      none.textContent = 'No holes traced inside this outline. On its photo, tap ⭕ Circle, then a hole\'s centre, then its edge.';
       det.appendChild(none);
       return det;
     }
@@ -536,6 +825,15 @@
       det.appendChild(off);
       return det;
     }
+    var map = document.createElement('div'); map.setAttribute('data-holes-map', role);
+    map.style.cssText = 'margin:2px 0 4px;background:#0b1013;border:1px solid #1d2a32;border-radius:8px;padding:4px;display:none;';
+    det.appendChild(map);
+    // What the fields mean, once, on screen: the titles they had never show on a phone.
+    var legend = document.createElement('div'); legend.setAttribute('data-holes-legend', role);
+    legend.style.cssText = HINT + 'margin:0 0 4px;';
+    legend.textContent = 'Starts on: the face the hole is drilled from. Boss: a thick ring of plastic round the hole, for screws ' +
+      'and inserts (auto: on a hollow part). Slot: lets the screw slide, for holes measured to ±1–2 mm.';
+    det.appendChild(legend);
     keys.forEach(function(id, k){ det.appendChild(holeRow(ctx, k, id, n)); });
     // Apply one hole's settings to every hole: four M4 countersinks are set once.
     if(n > 1){
@@ -558,16 +856,46 @@
         };
       }else{
         all.textContent = 'Apply to all holes in this view';
-        all.disabled = true; all.style.opacity = '0.45'; all.title = 'Give one hole a type first';
+        all.disabled = true; all.style.opacity = '0.45';
+        var why = document.createElement('div'); why.style.cssText = HINT; why.textContent = 'Give one hole a type first.';
+        det.appendChild(all); det.appendChild(why); all = null;
       }
-      det.appendChild(all);
+      if(all) det.appendChild(all);
     }
+    // A pattern hole on a view hole: copy that hole's type onto it (one tap) so the pattern's
+    // plain cut no longer wipes out the insert or countersink there.
+    if(ctx.src === 'pattern') det.appendChild(copyTypesButton(ctx, keys));
     det.appendChild(pinBlock(ctx, keys));
     var w = document.createElement('div'); w.setAttribute('data-holes-warn', role);
     w.style.cssText = 'white-space:pre-line;font-size:12px;color:#f3c969;padding:2px 0 4px;';
     w.textContent = warnText(ctx);
     det.appendChild(w);
+    if(det.open) setTimeout(function(){ drawMap(role); }, 0);
     return det;
+  }
+  function copyTypesButton(ctx, keys){
+    var b = document.createElement('button'); b.type = 'button'; b.setAttribute('data-act', 'pattern-copy-types');
+    b.style.cssText = BTN + 'margin:6px 0 2px;display:none;';
+    function update(){
+      var ov = overlaps(ctx.info()).filter(function(o){ return o.vf.type; });
+      b.style.display = ov.length ? '' : 'none';
+      b.textContent = 'Give ' + ov.map(function(o){ return 'P' + (o.p + 1); }).join(', ') + ' the type of the hole ' + (ov.length === 1 ? 'it lands' : 'each lands') + ' on';
+    }
+    b.onclick = function(){
+      var J = window.CalibJob, part = J && J.part ? J.part() : null;
+      var host = part && part.views[ctx.featRole], hs = host ? (host.hole_spec || {}) : {}, hk = host ? ids(host) : [];
+      var store = ctx.v.hole_spec || {};
+      overlaps(ctx.info()).forEach(function(o){
+        var src = hs[hk[o.h]]; if(!src || keys[o.p] == null) return;
+        var c = JSON.parse(JSON.stringify(src)); c.c = centre(ctx.v, o.p);
+        store[keys[o.p]] = c;
+      });
+      ctx.v.hole_spec = store;
+      ctx.save(); ctx.preview(); logHoles(ctx); rerenderSection(ctx.role);
+    };
+    b._update = update;
+    update();
+    return b;
   }
   function rerenderSection(role){
     var s = sections[role];
@@ -584,18 +912,26 @@
       var info = s.ctx.info();
       s.el.querySelectorAll('[data-pin-after]').forEach(function(sp){
         var a = sp.getAttribute('data-a'), b = sp.getAttribute('data-b');
-        sp.textContent = (a == null || b == null) ? '' : pinResult(s.ctx, +a, +b, info);
+        var pr = (a == null || b == null) ? { text: '', bad: false } : pinResult(s.ctx, +a, +b, info, sp.getAttribute('data-mm'));
+        sp.textContent = pr.text; sp.style.color = pr.bad ? '#f3c969' : '#9fd3ff';
       });
-      s.el.querySelectorAll('[data-result]').forEach(function(sp){ sp.textContent = resultText(s.ctx, +sp.getAttribute('data-result')); });
+      s.el.querySelectorAll('[data-result]').forEach(function(sp){
+        var row = sp.closest('[data-hole-id]');
+        sp.textContent = resultText(s.ctx, +sp.getAttribute('data-result'), row ? row.getAttribute('data-hole-id') : null);
+      });
+      s.el.querySelectorAll('[data-where]').forEach(function(sp){ sp.textContent = whereText(s.ctx, +sp.getAttribute('data-where')); });
       s.el.querySelectorAll('[data-meas]').forEach(function(sp){
         var d = measure(s.ctx.v, +sp.getAttribute('data-meas'), info, s.ctx.featRole, s.ctx.src);
         if(d) sp.textContent = '⌀ ' + f2(d) + ' mm traced';
       });
+      var cb = s.el.querySelector('[data-act="pattern-copy-types"]'); if(cb && cb._update) cb._update();
       var w = s.el.querySelector('[data-holes-warn]'); if(w) w.textContent = warnText(s.ctx);
+      if(s.el.open) drawMap(role);
     });
   }
 
   window.CalibHoles = { TYPES: TYPES, AXES_UV: AXES_UV, loadTable: loadTable, table: function(){ return _table; },
                         ids: ids, measure: measure, ringMeasure: ringMeasure, nearest: nearest, specsFor: specsFor,
-                        pinsFor: pinsFor, rekey: rekey, section: section, refresh: refresh, parseLen: parseLen };
+                        pinsFor: pinsFor, rekey: rekey, section: section, refresh: refresh, parseLen: parseLen,
+                        overlaps: overlaps, _typo: typo, _pinResult: pinResult };
 })();

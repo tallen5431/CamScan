@@ -117,7 +117,10 @@
       if(wc && within(wc)) better = 'It fits as the ' + LABEL[c] + ' view instead.';
       return !!better;
     });
-    return msg + (better || ('It may not be a straight-on ' + role + ' view (taken at an angle, or a different face).'));
+    // A photo scaled from a misread marker read a 900 mm Side as 230 mm, and this used to blame
+    // only the camera angle: the photo's own scale is as likely, and has a fix (re-scale it).
+    return msg + (better || ('It may not be a straight-on ' + role + ' view (taken at an angle, or a different face), ' +
+                             'or this photo’s scale is wrong.'));
   }
   // What the part still needs, by size: a Top alone has no height, and saying which photo
   // gives it is the next step.
@@ -129,7 +132,7 @@
       out.push('Add a ' + LABEL[src[0]] + ' or ' + LABEL[src[1]] + ' photo for the ' + ax +
                (ax === 'height' ? ', or type the height in Build 3D part' : ''));
     });
-    return out.length ? out.join('; ') + '.' : 'Every size has a view.';
+    return out.length ? out.join('; ') + '.' : 'Length, width and height all come from your photos.';
   }
 
   // The photo an outline came from goes into the job too: a view whose photo is not stored
@@ -160,9 +163,47 @@
   function scaleFacts(o){
     var out = {};
     try{
-      out.ruler = !!(o && o.opts && o.opts.manualMmPerPx > 0 && !o.opts.manualHomography);
+      // A squared-up scale still comes from the ruler, at the ruler's height (scaleSource()).
+      var src = (o && typeof o.scaleSource === 'function') ? o.scaleSource() : null;
+      out.ruler = src ? (src === 'line' || src === 'squared') : !!(o && o.opts && o.opts.manualMmPerPx > 0 && !o.opts.manualHomography);
       out.plane_mm = (o && typeof o.featureHeightMM === 'function') ? (Number(o.featureHeightMM()) || 0) : 0;
     }catch(e){}
+    return out;
+  }
+
+  // How sure the view's scale is, kept on the view: its outline's long side's ± (as the photo
+  // labels show it) relative to that length, and why, in words. The Build dialog lets the
+  // surer view set a size two views show: the walkthrough's Top read 817.8 ± 16.9 mm (an
+  // angled shot, lens estimated) and its Side 798.4 ± 3.4 (square-on), and the Top set the
+  // length, the true one being 800.
+  function scaleDoubt(o, sizeMm){
+    var out = {};
+    try{
+      var b = o && o.scaleBasis ? o.scaleBasis() : null, s = o && o.getScale ? o.getScale() : 0;
+      if(!b || !(s > 0) || !sizeMm) return out;
+      var L = Math.max(Number(sizeMm[0]) || 0, Number(sizeMm[1]) || 0);
+      var u = (L > 0 && o.lengthPm) ? o.lengthPm(L / s, L) : null;
+      if(!u || !(u.pm > 0)) return out;
+      out.pm_rel = Math.round(u.pm / L * 1e5) / 1e5;
+      var est = !(o.data && o.data.camera && o.data.camera.focal_source === 'exif');
+      out.pm_why = b.source === 'squared' ? 'squared up from an angled photo' + (est ? ', lens estimated' : '')
+                 : b.source === 'line' ? 'ruler, shot square-on'
+                 : b.source === 'marker' ? 'printed marker' : b.source === 'rect' ? 'measured rectangle' : '';
+    }catch(e){}
+    return out;
+  }
+  // Which view sets a size two views show, when the user has not chosen: the one whose ± is
+  // clearly smaller (under 0.6 of the other's); otherwise the usual one (part_builder's order).
+  var USUAL = { length: 'top', width: 'top', height: 'side' }, OTHER = { length: 'side', width: 'end', height: 'end' };
+  function autoSource(p, o){
+    var out = {};
+    ['length', 'width', 'height'].forEach(function(ax){
+      if(o.axis_source && o.axis_source[ax]) return;
+      var a = p.views[USUAL[ax]], b = p.views[OTHER[ax]];
+      if(!a || !b) return;
+      var pa = Number(a.pm_rel), pb = Number(b.pm_rel);
+      if(pa > 0 && pb > 0 && pb < 0.6 * pa) out[ax] = OTHER[ax];
+    });
     return out;
   }
 
@@ -196,8 +237,19 @@
     if(!forced){
       var warn = assignWarning(role, prof, p.views), held = { prof: prof, photo: here };
       if(warn){
-        toast(warn, 30000, [{ label: 'Save anyway', fn: function(){ assign(role, held); } },
-                            { label: 'Cancel', fn: function(){} }]);
+        // Two ways out besides Save anyway: set this photo's scale again (the photo is open),
+        // or save it scaled to the size the other view already has ("Known overall length"
+        // could not do that: it rescaled the part, not this photo, and the refusal came back).
+        var acts = [{ label: 'Save anyway', fn: function(){ assign(role, held); } }];
+        if(o._openScalePanel) acts.push({ label: '📐 Re-scale this photo', fn: function(){ o._openScalePanel(true); } });
+        var w0 = sizeCheck(role, viewSize({ size_mm: prof.size_mm }, role), p.views);
+        if(w0 && w0.have > 0 && w0.want > 0){
+          var f0 = w0.want / w0.have;
+          acts.push({ label: 'Scale it to the ' + LABEL[w0.other] + '’s ' + w0.want.toFixed(0) + ' mm ' + w0.axis,
+                      fn: function(){ if(assign(role, held)) matchScale(role, f0, 'scaled to the ' + LABEL[w0.other] + '’s ' + w0.axis + ' (its photo’s scale was off)'); } });
+        }
+        acts.push({ label: 'Cancel', fn: function(){} });
+        toast(warn, 30000, acts);
         return false;
       }
     }
@@ -225,6 +277,7 @@
     }
     if(role === 'cavity' && !p.opts.cavity_view) p.opts.cavity_view = 'end';
     if(nv && !kept) Object.assign(nv, scaleFacts(o));
+    if(nv) Object.assign(nv, scaleDoubt(o, prof.size_mm));
     job.savePart();
     // The trace's Detail bar stayed open through the assignment, over the very end of the
     // outline the "Saved as…" message asks the user to check.
@@ -232,9 +285,18 @@
     // Larger first, whichever way the photo was held: "160 × 134", never "134 × 160".
     var s = prof.size_mm ? prof.size_mm.slice().sort(function(a, b){ return b - a; }) : null;
     var have = ALL_ROLES.filter(function(r){ return p.views[r]; }).map(function(r){ return LABEL[r]; });
-    toast('Saved as the ' + LABEL[role] + ' view (' + (s ? s[0].toFixed(1) + ' × ' + s[1].toFixed(1) : '?') + ' mm). ' +
-          '3D part views: ' + have.join(', ') + '. ' + missingNote(p.views),
-          8000, { label: '🧩 Build 3D part', fn: open });
+    // A hole pattern is its holes, not its sheet of paper: "Saved as the Hole pattern view
+    // (540.3 × 400.3 mm)" gave the rubbing's size and not the 5 holes it was for.
+    if(role === 'pattern'){
+      var nh = (nv && Array.isArray(nv.holes)) ? nv.holes.length : 0;
+      var tgt = LABEL[(nv && nv.target) || 'top'] || 'Top';
+      toast('Hole pattern: ' + nh + ' hole' + (nh === 1 ? '' : 's') + ', placed on the ' + tgt + '. ' +
+            '3D part views: ' + have.join(', ') + '. ' + missingNote(p.views), 8000, { label: '🧩 Build 3D part', fn: open });
+    }else{
+      toast('Saved as the ' + LABEL[role] + ' view (' + (s ? s[0].toFixed(1) + ' × ' + s[1].toFixed(1) : '?') + ' mm). ' +
+            '3D part views: ' + have.join(', ') + '. ' + missingNote(p.views),
+            8000, { label: '🧩 Build 3D part', fn: open });
+    }
     var panel = document.getElementById('cal-part-panel');
     if(panel) render();
     return true;
@@ -257,9 +319,16 @@
   function pick(anchor){
     var prev = document.getElementById('cal-part-pick'); if(prev){ prev.remove(); return; }
     var box = document.createElement('div'); box.id = 'cal-part-pick';
-    box.style.cssText = 'position:fixed;z-index:42;left:50%;top:16%;transform:translateX(-50%);background:#0e0e0e;' +
-      'border:2px solid #00d4ff;border-radius:10px;padding:12px 14px;box-shadow:0 8px 24px rgba(0,0,0,.6);' +
-      'font:14px Segoe UI,system-ui,sans-serif;color:#eee;max-width:calc(100vw - 16px);';
+    // On a phone a full-width bottom sheet: centred, it was a 195 px column whose text wrapped
+    // line after line, with Cancel below the screen.
+    var sheet = (window.innerWidth || 1000) < 600;
+    box.style.cssText = sheet
+      ? 'position:fixed;z-index:42;left:0;right:0;bottom:0;max-height:88vh;overflow:auto;background:#0e0e0e;box-sizing:border-box;' +
+        'border-top:2px solid #00d4ff;border-radius:14px 14px 0 0;padding:12px 14px calc(12px + env(safe-area-inset-bottom,0px));' +
+        'box-shadow:0 -8px 24px rgba(0,0,0,.6);font:14px Segoe UI,system-ui,sans-serif;color:#eee;'
+      : 'position:fixed;z-index:42;left:50%;top:16%;transform:translateX(-50%);background:#0e0e0e;' +
+        'border:2px solid #00d4ff;border-radius:10px;padding:12px 14px;box-shadow:0 8px 24px rgba(0,0,0,.6);' +
+        'font:14px Segoe UI,system-ui,sans-serif;color:#eee;width:min(460px,calc(100vw - 16px));max-height:80vh;overflow:auto;box-sizing:border-box;';
     var h = document.createElement('div'); h.textContent = 'This outline is the part’s…';
     h.style.cssText = 'font-weight:700;margin-bottom:8px;';
     box.appendChild(h);
@@ -283,13 +352,14 @@
       }
       b.innerHTML = '<b>' + esc(r[1]) + '</b> <span style="color:#9aa;font-size:12px;">— ' + esc(r[2]) + '</span>' +
         '<br><span class="' + (r[0] === 'pattern' ? 'cal-part-tip-pattern' : 'cal-part-tip') + '" style="color:#7f9aa5;font-size:11.5px;">📷 ' + esc(r[3]) + '</span>' + note;
-      b.style.cssText = 'display:block;width:100%;text-align:left;min-height:44px;margin:4px 0;padding:8px 10px;' +
+      b.style.cssText = 'display:block;width:100%;text-align:left;min-height:48px;margin:4px 0;padding:8px 10px;' +
         'border-radius:8px;background:#151515;color:#eee;border:1px solid #2a3540;cursor:pointer;';
       b.onclick = function(){ box.remove(); assign(r[0]); };
       box.appendChild(b);
     });
     var x = document.createElement('button'); x.type = 'button'; x.textContent = 'Cancel';
-    x.style.cssText = 'margin-top:6px;min-height:44px;padding:6px 12px;border-radius:8px;background:none;color:#9aa;border:1px solid #2a3540;cursor:pointer;';
+    x.style.cssText = 'margin-top:6px;min-height:48px;padding:6px 12px;border-radius:8px;background:none;color:#9aa;border:1px solid #2a3540;cursor:pointer;' +
+      (sheet ? 'width:100%;' : '');
     x.onclick = function(){ box.remove(); };
     box.appendChild(x);
     box.addEventListener('keydown', function(e){ if(e.key === 'Escape'){ e.stopPropagation(); box.remove(); } });
@@ -349,7 +419,20 @@
         v.size_mm = prof.size_mm; v.updated = new Date().toISOString(); n++;
       }
       var sf = scaleFacts(o);
+      // A face height moved on a squared scale changes the homography, not always the mm/px
+      // the check above compares, so a Match factor would count the same error twice.
+      if(Number(v.scale) > 0 && Math.abs(Number(v.scale) - 1) > 1e-6 && isFinite(Number(v.plane_mm)) &&
+         Math.abs((Number(sf.plane_mm) || 0) - Number(v.plane_mm)) > 0.5 && !dropped.some(function(d){ return d.role === r; })){
+        dropped.push({ role: r, scale: Number(v.scale) });
+        ALL_ROLES.forEach(function(q){
+          var w = p.views[q];
+          if(!w || (w !== v && !(v.source && w.source === v.source))) return;
+          delete w.scale; delete w.scale_undo; delete w.scale_note;
+        });
+      }
       if(sf.ruler !== v.ruler || sf.plane_mm !== v.plane_mm){ v.ruler = sf.ruler; v.plane_mm = sf.plane_mm; n++; }
+      var sd = scaleDoubt(o, prof.size_mm);
+      if(sd.pm_rel && (Math.abs((Number(v.pm_rel) || 0) - sd.pm_rel) > 1e-4 || v.pm_why !== sd.pm_why)){ v.pm_rel = sd.pm_rel; v.pm_why = sd.pm_why; n++; }
       if(v.orphan){ delete v.orphan; n++; }
       if(v.unscaled){ delete v.unscaled; n++; }
     });
@@ -400,7 +483,10 @@
     if(!Array.isArray(v.holes) || !v.holes.length) return 'No holes traced inside it yet — trace them on its photo.';
     return null;
   }
-  // The fit profile the printer uses (calib.fit.js, when present): hole compensation and shrink.
+  // The fit profile the printer uses (calib.fit.js, when present): hole compensation, shrink,
+  // the pin fits (slip / snug / press: a pin hole is the pin plus one of them) and the
+  // first-layer chamfer. Without the last four the server cut pins with the Default's fits and
+  // no chamfer, whatever the coupon had measured.
   function fitProfile(){
     var F = window.CalibFit;
     if(!F || typeof F.active !== 'function') return null;
@@ -409,7 +495,7 @@
     if(a && a.profile && typeof a.profile === 'object') a = a.profile;
     if(!a || typeof a !== 'object') return null;
     var out = {}, any = false;
-    ['hole_comp_mm', 'shrink_xy_pct', 'shrink_z_pct'].forEach(function(k){
+    ['hole_comp_mm', 'shrink_xy_pct', 'shrink_z_pct', 'slip_mm', 'snug_mm', 'press_mm', 'bed_chamfer_mm'].forEach(function(k){
       var x = Number(a[k]);
       if(a[k] != null && a[k] !== '' && isFinite(x)){ out[k] = x; any = true; }
     });
@@ -514,6 +600,9 @@
                 features: true };
     var fp = fitProfile();
     if(fp) out.fit_profile = fp;
+    // The Build dialog's switch turns the profile's first-layer chamfer off for this part
+    // (a part that must sit dead flat, say); on, the profile's value applies.
+    if(o.no_chamfer) out.bed_chamfer_mm = 0;
     if(o.wall && o.open_side === 'top') out.open_side = 'top';
     // Sizes measured on the part itself, which the views are scaled to.
     var known = {};
@@ -525,6 +614,8 @@
       var r = o.axis_source[ax];
       if(p.views[r] && AXES[r] && AXES[r].indexOf(ax) >= 0) src[ax] = r;
     });
+    var auto = autoSource(p, o);
+    Object.keys(auto).forEach(function(ax){ src[ax] = auto[ax]; });
     if(Object.keys(src).length) out.axis_source = src;
     // The ends' slope and edge radius stand in for a Side view; a traced one shapes them itself.
     if(!p.views.side && o.ends && (o.ends.slope_deg > 0 || o.ends.radius_mm > 0)){
@@ -534,6 +625,9 @@
     if(!p.views.end && o.section && (o.section.radius_mm > 0 || o.section.draft_deg > 0)){
       out.section = { radius_mm: o.section.radius_mm || 0, draft_deg: o.section.draft_deg || 0 };
     }
+    // ✂ Split (calib.split.js): sent on every build with the bed, so the server's piece count
+    // (info.split_plan) is the one the ZIP is cut by.
+    if(window.CalibSplit) out.split = window.CalibSplit.request(o, bed());
     return out;
   }
 
@@ -581,6 +675,7 @@
 
   function open(){
     var prev = document.getElementById('cal-part-panel'); if(prev) prev.remove();
+    solidOk = false;                          // ask again about a heavy solid each time
     sync();                                   // views from this photo: bring them up to date first
     // The trace's Detail slider and the last message sit above everything; with the dialog
     // open they only cover it.
@@ -647,6 +742,12 @@
     el.id = id;
     el.style.cssText = 'min-height:38px;padding:6px 8px;background:#0b1013;border:1px solid #29414c;border-radius:8px;color:#eef;font:14px Segoe UI,system-ui,sans-serif;';
     wrap.appendChild(el);
+    // One grey line of what the field does, on screen (a phone never shows a title).
+    if(attrs && attrs.hint){
+      var h = document.createElement('span'); h.className = 'cal-part-hint'; h.textContent = attrs.hint;
+      h.style.cssText = 'font-size:11.5px;color:#7f9aa5;line-height:1.35;';
+      wrap.appendChild(h);
+    }
     return { wrap: wrap, el: el };
   }
   function check(label, id, on){
@@ -673,6 +774,45 @@
     w.appendChild(el);
     return { wrap: w, el: el };
   }
+  function o3(){ var job = J(); return (job && job.part && job.part().opts) || {}; }
+  // The move (du, dv) that lays the pattern's holes over the target view's own: each pattern
+  // hole paired with the nearest view hole once the groups' centres agree, then the mean
+  // offset of those pairs. null when either group has no holes.
+  function patternShift(info, target){
+    var fs = (info && info.features) || [];
+    var P = fs.filter(function(f){ return f.src === 'pattern' && f.role === target && isFinite(f.u); });
+    var V = fs.filter(function(f){ return f.src === 'view' && f.role === target && isFinite(f.u); });
+    if(!P.length || !V.length) return null;
+    function mean(a){ return [a.reduce(function(s, f){ return s + f.u; }, 0) / a.length, a.reduce(function(s, f){ return s + f.v; }, 0) / a.length]; }
+    var mp = mean(P), mv = mean(V), d = [mv[0] - mp[0], mv[1] - mp[1]];
+    for(var it = 0; it < 3; it++){
+      var su = 0, sv = 0;
+      P.forEach(function(pf){
+        var best = null, bd = Infinity;
+        V.forEach(function(vf){ var dd = Math.hypot(pf.u + d[0] - vf.u, pf.v + d[1] - vf.v); if(dd < bd){ bd = dd; best = vf; } });
+        su += best.u - pf.u; sv += best.v - pf.v;
+      });
+      d = [su / P.length, sv / P.length];
+    }
+    return Math.hypot(d[0], d[1]) < 0.05 ? null : d;
+  }
+  // "Pattern holes: P1 70 mm from the left end, 50 mm from the upper edge" from the last preview.
+  function patternWhere(){
+    var el = document.getElementById('cal-part-pattern-where'), lu = document.getElementById('cal-part-pattern-lineup');
+    var job = J(); if(!el || !job) return;
+    var pt = job.part().views.pattern, t = (pt && pt.target) || 'top', info = lastInfo || {}, z = info.size_mm;
+    var fs = (info.features || []).filter(function(f){ return f.src === 'pattern' && isFinite(f.u); });
+    var ps = z ? (t === 'top' ? [z[0], z[1]] : t === 'side' ? [z[0], z[2]] : [z[1], z[2]]) : null;
+    el.textContent = (fs.length && ps) ? 'Pattern holes now: ' + fs.slice(0, 4).map(function(f){
+      return 'P' + (f.i + 1) + ' ' + f.u.toFixed(0) + ' mm from the left end, ' + (ps[1] - f.v).toFixed(0) + ' mm from the upper edge' +
+        (f.cut === false ? ' (off the part)' : '');
+    }).join('; ') + (fs.length > 4 ? '; …' : '') + '.' : '';
+    if(lu){
+      var d = patternShift(info, t), nv = (info.features || []).filter(function(f){ return f.src === 'view' && f.role === t; }).length;
+      lu.style.display = d ? '' : 'none';
+      if(d) lu.textContent = '⌖ Line up with the ' + LABEL[t] + '’s own ' + nv + ' hole' + (nv === 1 ? '' : 's') + ' (moves ' + Math.hypot(d[0], d[1]).toFixed(1) + ' mm)';
+    }
+  }
   // The hole pattern's row: which view it goes on, and a nudge along that view's axes (it is
   // centred on the view's outline, turned and flipped by the row's ⟲ ⇋ ⇵).
   function patternRow(p, v){
@@ -692,9 +832,10 @@
     ts.onchange = function(){ v.target = ts.value; job.savePart(); render(); };
     tl.appendChild(ts); tl.appendChild(document.createTextNode('view'));
     box.appendChild(tl);
-    var ax = AXES[v.target || 'top'];
-    var fx = smallNum('cal-part-pattern-dx', v.dx_mm, '0', 'Move along ' + ax[0] + ' (mm)', true);
-    var fy = smallNum('cal-part-pattern-dy', v.dy_mm, '0', 'along ' + ax[1] + ' (mm)', true);
+    // Which way is +: the drawing below lays the view out with u to the right and v up, and so
+    // does the server (part_builder._feature_plan adds dx along u, dy along v).
+    var fx = smallNum('cal-part-pattern-dx', v.dx_mm, '0', 'Move → towards the right end (+ mm)', true);
+    var fy = smallNum('cal-part-pattern-dy', v.dy_mm, '0', '↑ towards the upper edge as drawn (+ mm)', true);
     [fx, fy].forEach(function(f, i){
       f.el.addEventListener('change', function(){
         var x = parseFloat(f.el.value), key = i ? 'dy_mm' : 'dx_mm';
@@ -703,6 +844,26 @@
       });
       box.appendChild(f.wrap);
     });
+    // Where the pattern's holes are now, in the part's terms, and a one-tap line-up with the
+    // target view's own holes: the pattern is centred by the box round whatever paper the
+    // customer happened to rub, not by any edge or hole of the part.
+    var where = document.createElement('div'); where.id = 'cal-part-pattern-where';
+    where.style.cssText = 'flex-basis:100%;font-size:12px;color:#c9b8f0;';
+    box.appendChild(where);
+    var lu = document.createElement('button'); lu.type = 'button'; lu.id = 'cal-part-pattern-lineup';
+    lu.style.cssText = 'display:none;min-height:40px;padding:4px 12px;border-radius:8px;background:#151a1f;color:#cfe6ee;border:1px solid #29414c;font:600 12.5px Segoe UI,system-ui,sans-serif;cursor:pointer;';
+    lu.onclick = function(){
+      var d = patternShift(lastInfo, v.target || 'top');
+      if(!d) return;
+      var sg = (o3().wall && o3().open_side === 'top' && (v.target || 'top') !== 'top') ? -1 : 1;   // an open tray's Side/End are shown flipped
+      v.dx_mm = Math.round(((Number(v.dx_mm) || 0) + d[0]) * 100) / 100;
+      v.dy_mm = Math.round(((Number(v.dy_mm) || 0) + sg * d[1]) * 100) / 100;
+      fx.el.value = String(v.dx_mm); fy.el.value = String(v.dy_mm);
+      if(window.CalibLog) window.CalibLog.add('pattern_lineup', { dx: d[0], dy: d[1] });
+      job.savePart(); schedulePreview();
+    };
+    box.appendChild(lu);
+    patternWhere();
     var bad = patternProblem(p);
     if(bad){
       var w = document.createElement('div'); w.setAttribute('data-pattern-problem', '1');
@@ -715,7 +876,22 @@
   // Round a view's outside corners and fillet its inside ones (part_builder._round_view): a
   // small ◠ in the view's row, opening to two fields — closed, it takes no line of its own, so
   // the 3D view stays in sight under the rows.
-  var cornersOpen = {};
+  var cornersOpen = {}, viewsOpen = null;
+  // The views folded into one line, for a phone: "Top 900 × 160 ✓ · Side 900 × 25 ✓ · End —
+  // · 🔩 4 holes". A view that is not following its outline gets ⚠ instead of ✓.
+  function viewsLine(p){
+    var bits = [], holes = 0;
+    ['top', 'side', 'end', 'cavity', 'pattern'].forEach(function(r){
+      var v = p.views[r];
+      if(!v){ if(AXES[r]) bits.push('<span style="color:#7f8f98;">' + LABEL[r] + ' —</span>'); return; }
+      var sz = AXES[r] ? viewSize(v, r) : (v.size_mm || null), bad = v.orphan || v.unscaled || v.photo_removed;
+      if(r !== 'cavity' && Array.isArray(v.holes) && !v.no_holes) holes += v.holes.length;
+      bits.push('<b>' + esc(LABEL[r]) + '</b> ' + (sz ? sz[0].toFixed(0) + ' × ' + sz[1].toFixed(0) : '') +
+                (bad ? ' <span style="color:#f3c969;">⚠</span>' : ' <span style="color:#9fe6c2;">✓</span>'));
+    });
+    if(holes) bits.push('🔩 ' + holes + ' hole' + (holes === 1 ? '' : 's'));
+    return bits.join(' · ');
+  }
   function cornerToggle(role, v){
     var job = J(), det = document.createElement('details'); det.id = 'cal-part-corners-' + role;
     var set = Number(v.round_mm) > 0 || Number(v.fillet_mm) > 0;
@@ -723,8 +899,9 @@
     det.open = !!cornersOpen[role]; shape();
     det.addEventListener('toggle', function(){ cornersOpen[role] = det.open; shape(); });
     var sum = document.createElement('summary');
-    sum.textContent = '◠' + (set ? ' r ' + (Number(v.round_mm) || 0) + ' / ' + (Number(v.fillet_mm) || 0) : '');
-    sum.title = 'Round corners (' + LABEL[role] + ')'; sum.setAttribute('aria-label', sum.title);
+    // Words on the button, not in a title: a phone never shows a title.
+    sum.textContent = '◠ ' + (set ? 'Corners r ' + (Number(v.round_mm) || 0) + ' / ' + (Number(v.fillet_mm) || 0) : 'Round corners');
+    sum.setAttribute('aria-label', 'Round corners (' + LABEL[role] + ')');
     sum.style.cssText = 'list-style:none;cursor:pointer;min-width:44px;min-height:44px;box-sizing:border-box;display:inline-flex;align-items:center;' +
       'justify-content:center;padding:0 8px;border-radius:8px;background:#151515;color:' + (set ? '#9fe6c2' : '#cde') + ';border:1px solid #2a3540;';
     det.appendChild(sum);
@@ -738,7 +915,7 @@
         var x = parseFloat(f[0].el.value);
         if(isFinite(x) && x > 0) v[f[1]] = x; else delete v[f[1]];
         var on = Number(v.round_mm) > 0 || Number(v.fillet_mm) > 0;
-        sum.textContent = '◠' + (on ? ' r ' + (Number(v.round_mm) || 0) + ' / ' + (Number(v.fillet_mm) || 0) : '');
+        sum.textContent = '◠ ' + (on ? 'Corners r ' + (Number(v.round_mm) || 0) + ' / ' + (Number(v.fillet_mm) || 0) : 'Round corners');
         job.savePart(); schedulePreview();
       });
       box.appendChild(f[0].wrap);
@@ -765,24 +942,108 @@
     return (n === 1 && lack && !(o && o.depth) && !(o && o.known && Number(o.known[lack]) > 0)) ? lack : null;
   }
 
+  // ---- hollow by default ----------------------------------------------------------------
+  // A cover is what nearly every long, flat job is: the step pad (Top 818 × 321, Side 90 high)
+  // printed solid is 28 kg; with 3 mm walls 1.6 kg. A hole pattern means it bolts onto
+  // something, so it is a cover too. Only when no wall was ever typed (0 = solid on purpose),
+  // only once per part (clearing the box later is the user's choice), and only when the part
+  // is tall enough to hollow at all.
+  var AUTO_WALL = 3;
+  function wantsShell(views, o){
+    if(o.wall != null || o.wall_auto_done) return false;
+    var t = viewSize(views.top, 'top'); if(!t) return false;
+    var s = viewSize(views.side, 'side'), e = viewSize(views.end, 'end');
+    var h = s ? s[1] : e ? e[1] : (Number(o.depth) > 0 ? Number(o.depth) : null);
+    if(!(h >= 4 * AUTO_WALL)) return false;
+    o.wall_auto_done = true;
+    var flat = t[1] >= 2 * h;                                       // Top area ≥ 2 × Side's length × height
+    var heavy = t[0] * t[1] * h / 1000 * 1.2 > SOLID_ASK_G;        // grams if the box printed solid
+    return !!views.pattern || (flat && heavy);
+  }
+  function wallHint(o){
+    if(o.wall_auto && Number(o.wall) === AUTO_WALL) return 'Hollow cover, 3 mm walls (type 0 for solid).';
+    if(o.wall === 0) return 'Solid block (you typed 0). Type e.g. 3 for a hollow cover.';
+    return 'A cover or shell: e.g. 3. Type 0 for a solid block.';
+  }
+  function focusWall(){
+    var w = document.getElementById('cal-part-wall'); if(!w) return;
+    try{ w.scrollIntoView({ block: 'center', behavior: 'smooth' }); w.focus({ preventScroll: true }); }catch(e){}
+    w.style.borderColor = '#ff8a7a'; w.style.boxShadow = '0 0 0 2px rgba(255,138,122,.4)';
+  }
+  // The main button and the red line above it follow the last preview: a heavy part with the
+  // wall box empty gets "Set wall thickness" instead of a 28 kg download one tap away.
+  function wallGate(){
+    var b = document.getElementById('cal-part-build'), ww = document.getElementById('cal-part-wall-warn');
+    if(!b) return;
+    var o = o3(), i = lastInfo;
+    var g = (i && i.volume_mm3 > 0 && i.kind !== 'shell' && !i.wall_mm) ? i.volume_mm3 / 1000 * 1.2 : 0;
+    var need = g > SOLID_ASK_G && o.wall == null && !solidOk;
+    if(need){
+      b.setAttribute('data-needs-wall', '1'); b.textContent = '✏️ Set wall thickness';
+      b.title = 'Type a wall thickness first (e.g. 3), or 0 to print it solid';
+    }else{
+      var split = window.CalibSplit && document.getElementById('cal-part-build-zip') &&
+                  document.getElementById('cal-part-build-zip').style.display !== 'none';
+      b.removeAttribute('data-needs-wall'); b.textContent = split ? '🧊 Whole part STL' : '🧊 Download STL';
+      b.title = b.getAttribute('data-tip') || 'An STL for the printer';
+    }
+    if(ww){
+      ww.style.display = need ? '' : 'none';
+      ww.textContent = need ? 'This would print solid: ' + (g / 1000).toFixed(1) + ' kg of plastic. Type a wall thickness ' +
+                              '(e.g. 3) in “Make it a shell”, or 0 to print it solid.' : '';
+    }
+  }
+
   function render(){
     var card = document.getElementById('cal-part-card'); if(!card) return;
     var job = J(); if(!job) return;
     var p = job.part(), o = p.opts, touch = coarse();
     var nViews = ['top', 'side', 'end'].filter(function(r){ return p.views[r]; }).length;
     card.innerHTML = '';
+    // Layout. On a 390 px phone the first screen used to be all view rows, the part itself a
+    // scroll away; now the part comes first and the views fold into one line ("Top 900 × 160 ✓
+    // · Side 900 × 25 ✓ · End —  Edit views ▸"). At 1100 px and wider the controls and the
+    // part sit side by side, instead of a 670 px column with the preview under the footer.
+    var narrow = touch || (window.innerWidth || 1000) < 700, wide = !touch && (window.innerWidth || 0) >= 1100;
+    card.style.width = wide ? 'min(1180px,100%)' : 'min(640px,100%)';
+    var L = card, Rc = card;
+    if(wide){
+      var grid = document.createElement('div'); grid.id = 'cal-part-cols';
+      grid.style.cssText = 'display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.1fr);gap:16px;align-items:start;';
+      L = document.createElement('div'); L.id = 'cal-part-col-l'; L.style.minWidth = '0';
+      Rc = document.createElement('div'); Rc.id = 'cal-part-col-r'; Rc.style.cssText = 'min-width:0;position:sticky;top:0;';
+      grid.append(L, Rc);
+    }
     var hd = document.createElement('div'); hd.style.cssText = 'display:flex;align-items:center;gap:10px;margin-bottom:6px;';
     var t = document.createElement('div'); t.textContent = 'Build a 3D part from views'; t.style.cssText = 'font-weight:700;font-size:16px;flex:1;';
     var x = document.createElement('button'); x.type = 'button'; x.textContent = '✕'; x.setAttribute('aria-label', 'Close');
     x.style.cssText = 'min-width:44px;min-height:44px;border-radius:8px;background:none;color:#9aa;border:1px solid #2a3540;cursor:pointer;';
     x.onclick = close;
     hd.append(t, x); card.appendChild(hd);
+    if(wide) card.appendChild(grid);
+    var viewsHost = L, viewsDet = null;
+    if(narrow && nViews){
+      viewsDet = document.createElement('details'); viewsDet.id = 'cal-part-views';
+      viewsDet.style.cssText = 'margin:0 0 8px;border:1px solid #22303a;border-radius:9px;padding:0 9px;';
+      var vsum = document.createElement('summary'); vsum.id = 'cal-part-views-sum';
+      vsum.style.cssText = 'list-style:none;cursor:pointer;min-height:44px;display:flex;align-items:center;gap:8px;font-size:12.5px;color:#cde;';
+      var vtx = document.createElement('span'); vtx.style.cssText = 'flex:1;min-width:0;line-height:1.35;padding:6px 0;';
+      vtx.innerHTML = viewsLine(p);
+      var vgo = document.createElement('span'); vgo.style.cssText = 'flex:none;color:#7fd8ef;font-weight:600;';
+      vsum.append(vtx, vgo);
+      viewsDet.appendChild(vsum);
+      var anyFlag = ALL_ROLES.some(function(r){ var w = p.views[r]; return w && (w.orphan || w.unscaled || w.photo_removed); });
+      viewsDet.open = viewsOpen != null ? viewsOpen : anyFlag;
+      vgo.textContent = viewsDet.open ? 'Hide ▾' : 'Edit views ▸';
+      viewsDet.addEventListener('toggle', function(){ viewsOpen = viewsDet.open; vgo.textContent = viewsDet.open ? 'Hide ▾' : 'Edit views ▸'; });
+      viewsHost = viewsDet;
+    }
     var sub = document.createElement('div'); sub.id = 'cal-part-intro';
     sub.style.cssText = 'font-size:12.5px;color:#9fb2bb;margin-bottom:10px;line-height:1.45;';
     // Lining views up means nothing until there are two of them.
     sub.textContent = 'Each view is a traced outline, from whichever photo shows it best (select an outline, then 🧩 Use in 3D part). ' +
-      (nViews >= 2 ? 'The part keeps only what every view agrees is material. ✨ Line up turns the views to agree (or use ⟲ / ⇋ / ⇵).' : '');
-    card.appendChild(sub);
+      (nViews >= 2 ? 'The part keeps only what every view agrees is material. ✨ Line up turns the views to agree (or use ⟲ Turn / ⇋ Flip ends / ⇵ Flip over).' : '');
+    viewsHost.appendChild(sub);
     // Photos in the part but under two views: the guided build walks them, Top, Side, End.
     var nPhotos = (job.photos ? job.photos().length : 0);
     if(nViews < 2 && nPhotos >= 2 && window.CalibGuided){
@@ -790,8 +1051,9 @@
       gb.textContent = '🪄 Guided build — use my ' + nPhotos + ' photos as Top, Side, End';
       gb.style.cssText = 'min-height:44px;width:100%;margin:0 0 8px;border-radius:10px;cursor:pointer;background:#00d4ff;color:#000;border:none;font:700 14px Segoe UI,system-ui,sans-serif;';
       gb.onclick = function(){ close(); window.CalibGuided.start(); };
-      card.appendChild(gb);
+      L.appendChild(gb);
     }
+    if(viewsDet) L.appendChild(viewsDet);
 
     ROLES.forEach(function(r){
       var v = p.views[r[0]];
@@ -829,13 +1091,14 @@
       var hb = meta.querySelector('button[data-act="holes"]');
       if(hb) hb.onclick = function(){ v.no_holes = !v.no_holes; job.savePart(); render(); };
       if(v){
-        var acts = [['rot', '⟲', 'Rotate a quarter turn'], ['fliph', '⇋', 'Flip end for end'], ['flipv', '⇵', 'Flip upside down'],
-                    ['clear', '✕', 'Remove this view']];
-        if(scaled) acts.unshift(['unscale', '↶', 'Undo the scale match']);
+        // The icons alone (⟲ ⇋ ⇵) meant nothing on a phone, where their titles never show.
+        var acts = [['rot', '⟲ Turn', 'Turn a quarter turn'], ['fliph', '⇋ Flip ends', 'Flip end for end'], ['flipv', '⇵ Flip over', 'Flip upside down'],
+                    ['clear', '✕ Remove', 'Remove this view']];
+        if(scaled) acts.unshift(['unscale', '↶ Undo match', 'Undo the scale match']);
         acts.forEach(function(b){
           var btn = document.createElement('button'); btn.type = 'button'; btn.textContent = b[1]; btn.title = b[2];
           btn.setAttribute('data-act', b[0]); btn.setAttribute('aria-label', b[2] + ' (' + r[1] + ')');
-          btn.style.cssText = 'min-width:44px;min-height:44px;border-radius:8px;background:#151515;color:#cde;border:1px solid #2a3540;cursor:pointer;';
+          btn.style.cssText = 'min-width:44px;min-height:44px;padding:0 9px;border-radius:8px;background:#151515;color:#cde;border:1px solid #2a3540;cursor:pointer;font:12.5px Segoe UI,system-ui,sans-serif;';
           btn.onclick = function(){
             if(b[0] === 'clear'){ job.clearPartView(r[0]); render(); return; }
             if(b[0] === 'unscale'){ undoScale(r[0]); return; }
@@ -860,7 +1123,7 @@
         row.appendChild(mv);
         if(AXES[r[0]]) row.appendChild(cornerToggle(r[0], v));
       }
-      card.appendChild(row);
+      viewsHost.appendChild(row);
       if(v && r[0] === 'side'){
         // A side profile traced of one end only (the toe, photographed close) shapes that end;
         // the rest of the length continues at the height of its cut edge.
@@ -874,15 +1137,22 @@
         sel.value = v.covers || 'all';
         sel.onchange = function(){ if(sel.value === 'all') delete v.covers; else v.covers = sel.value; job.savePart(); schedulePreview(); };
         cv.appendChild(sel);
-        card.appendChild(cv);
+        viewsHost.appendChild(cv);
       }
-      if(v && r[0] === 'pattern') card.appendChild(patternRow(p, v));
+      if(v && r[0] === 'pattern') viewsHost.appendChild(patternRow(p, v));
       // 🔩 Holes (n): types, sizes and spacings of the holes traced in this outline.
       if(v && r[0] !== 'cavity' && H() && (r[0] === 'pattern' || (Array.isArray(v.holes) && v.holes.length))){
         var isPat = r[0] === 'pattern';
-        card.appendChild(H().section({ role: r[0], v: v, src: isPat ? 'pattern' : 'view',
-          featRole: isPat ? (v.target || 'top') : r[0], name: isPat ? 'hole pattern' : LABEL[r[0]] + ' view',
-          save: function(){ job.savePart(); }, preview: schedulePreview, info: function(){ return lastInfo; } }));
+        var fr = isPat ? (v.target || 'top') : r[0];
+        // At the top level, not inside the folded "Edit views ▸": setting what each hole is
+        // is the main fit-first-time step, and it took 3+ taps and a scroll to reach.
+        (viewsDet ? L : viewsHost).appendChild(H().section({ role: r[0], v: v, src: isPat ? 'pattern' : 'view',
+          featRole: fr, name: isPat ? 'hole pattern' : LABEL[r[0]] + ' view',
+          save: function(){ job.savePart(); }, preview: schedulePreview, info: function(){ return lastInfo; },
+          // The small map of the holes (the preview's outline of that view), and whether the part
+          // is a cover open underneath (an insert then goes in from the underside).
+          shape: function(){ return lastPv && lastPv.views ? lastPv.views[fr] : null; },
+          hollow: function(){ var oo = J().part().opts; return !!oo.wall && oo.open_side !== 'top'; } }));
       }
     });
 
@@ -923,14 +1193,6 @@
       ck.onclick = function(){ window.CalibCheck.part(); };
       bar3.appendChild(ck);
     }
-    // ✅ Job done (calib.jobdone.js): how the job went, into the job log.
-    if(window.CalibJobDone){
-      var jd = document.createElement('button'); jd.type = 'button'; jd.id = 'cal-part-jobdone'; jd.textContent = '✅ Job done';
-      jd.title = 'Log how this job went: minutes in Fusion, test parts, whether it fitted';
-      jd.style.cssText = 'min-height:40px;padding:3px 10px;border-radius:7px;background:rgba(21,26,31,.85);color:#cfe6ee;border:1px solid #29414c;font-size:12px;cursor:pointer;';
-      jd.onclick = function(){ window.CalibJobDone.open(); };
-      bar3.appendChild(jd);
-    }
     v3.appendChild(bar3);
     // Line up's word on the arrangement shown, while the views are still the ones it lined up.
     if(_lineMsg && _arr && _arr.sig === viewsSig(p)){
@@ -943,6 +1205,13 @@
     hint3.style.cssText = 'position:absolute;right:10px;bottom:6px;font-size:11px;color:#6f8791;pointer-events:none;';
     hint3.textContent = hintTxt;
     v3.appendChild(hint3);
+    // A refused preview says why over the empty 3D area, with its buttons: a blank box with the
+    // reason only in the footer read as "nothing happened".
+    var msg3 = document.createElement('div'); msg3.id = 'cal-part-3d-msg';
+    msg3.style.cssText = 'display:none;position:absolute;left:8px;right:8px;top:56px;max-height:calc(100% - 64px);overflow:auto;' +
+      'font-size:12.5px;line-height:1.45;color:#f0d3c6;background:rgba(17,22,26,.94);border:1px solid #5d3a2c;border-radius:9px;padding:8px 10px;';
+    msg3.addEventListener('click', statusClick);
+    v3.appendChild(msg3);
     hook3d(cv3);
 
     // One view and nothing standing in for the size it cannot show: the preview stays empty,
@@ -956,45 +1225,59 @@
     }
     // Normally the part comes straight under its views, in sight while they are turned and
     // flipped. With one view it is empty until that size is typed, so the field comes first.
-    if(note) card.appendChild(note); else card.appendChild(v3);
+    if(note) L.appendChild(note);
+    else if(wide) Rc.appendChild(v3);
+    else if(viewsDet) L.insertBefore(v3, viewsDet);
+    else L.appendChild(v3);
     var opts = document.createElement('div'); opts.style.cssText = 'display:flex;flex-wrap:wrap;gap:10px;margin:10px 0 4px;';
     var fDepth = field(DEPTH_LABEL[lack] || DEPTH_LABEL.height, 'cal-part-depth', o.depth, { placeholder: 'from views' });
     if(note){
       fDepth.el.style.borderColor = '#f3c969'; fDepth.el.style.boxShadow = '0 0 0 2px rgba(243,201,105,.35)';
     }
-    var fWall = field('Hollow — wall (mm)', 'cal-part-wall', o.wall, { placeholder: 'solid' });
+    // "Hollow — wall" did not read as "cover" to a non-CAD user, and the 900 mm step-pad cover
+    // came out a solid 3.6-litre block (about 4.5 kg of ASA) with nothing pointing at the cost.
+    // In the final walkthrough a Top + Side cover still opened solid ("23370 cm³ ≈ 28.0 kg of
+    // plastic") with 🧊 Download STL the bright button: a long, flat part, or one carrying a
+    // hole pattern, now starts hollow with 3 mm walls, and says how to make it solid.
+    var autoWall = wantsShell(p.views, o);
+    if(autoWall){ o.wall = AUTO_WALL; o.wall_auto = true; job.savePart(); }
+    var fWall = field('Make it a shell: wall thickness (mm)', 'cal-part-wall', o.wall,
+                      { placeholder: 'e.g. 3 (0 = solid)', hint: wallHint(o) });
+    fWall.el.addEventListener('input', function(){ delete o.wall_auto; });
     opts.append(fDepth.wrap, fWall.wrap);
     var cav = null;
     if(p.views.cavity){
       cav = {
         view: field('Cavity traced in', 'cal-part-cavview', o.cavity_view || 'end', { options: [['end', 'End view'], ['side', 'Side view'], ['top', 'Top view']] }),
-        clr: field('Fit clearance (mm)', 'cal-part-clearance', (o.clearance != null && o.clearance !== '') ? o.clearance : 0.4),
+        clr: field('Fit clearance (mm)', 'cal-part-clearance', (o.clearance != null && o.clearance !== '') ? o.clearance : 0.4, { hint: 'Gap all round, so it slips over.' }),
         open: field('Cavity runs', 'cal-part-cavopen', o.cavity_open || 'through', { options: [['through', 'all the way through'], ['min', 'in from the start'], ['max', 'in from the far end']] }),
         dep: field('…this far (mm)', 'cal-part-cavdepth', o.cavity_depth, { placeholder: 'all the way' }),
         align: field('If from another photo, sit it', 'cal-part-cavalign', o.cavity_align || 'bottom', { options: [['bottom', 'at the bottom'], ['center', 'centred'], ['top', 'at the top']] }),
       };
       opts.append(cav.view.wrap, cav.clr.wrap, cav.open.wrap, cav.dep.wrap, cav.align.wrap);
     }
-    card.appendChild(opts);
+    L.appendChild(opts);
 
     // Sizes already measured on the part: a tape on the real cover beats any photo's scale.
     var kn = o.known || {};
     var known = document.createElement('div'); known.style.cssText = 'display:flex;flex-wrap:wrap;gap:10px;margin:6px 0 4px;';
     var fKnown = ['length', 'width', 'height'].map(function(ax){
-      return field('Known overall ' + ax + ' (mm)', 'cal-part-known-' + ax, kn[ax], { placeholder: 'optional' });
+      return field('Exact ' + ax + ' if you measured it (mm)', 'cal-part-known-' + ax, kn[ax],
+                   { placeholder: 'optional', hint: 'Resizes the part to it.' });
     });
     fKnown.forEach(function(f){ known.appendChild(f.wrap); });
-    card.appendChild(known);
+    L.appendChild(known);
     // With no Side view the ends come out square; a sloped, rounded toe can be typed instead.
     var fSlope = null, fRad = null;
     if(!p.views.side){
       var en = o.ends || {};
       var ends = document.createElement('div'); ends.id = 'cal-part-ends';
       ends.style.cssText = 'display:flex;flex-wrap:wrap;gap:10px;margin:6px 0 4px;';
-      fSlope = field('End slope (°) — no Side view', 'cal-part-end-slope', en.slope_deg, { placeholder: 'square' });
-      fRad = field('End edge radius (mm)', 'cal-part-end-radius', en.radius_mm, { placeholder: 'sharp' });
+      fSlope = field('Slope the ends (°, 0 = square)', 'cal-part-end-slope', en.slope_deg,
+                     { placeholder: 'square', hint: 'No Side photo: the toe’s angle.' });
+      fRad = field('Round the ends’ top edge (mm)', 'cal-part-end-radius', en.radius_mm, { placeholder: 'sharp', hint: 'Its radius; empty = sharp.' });
       ends.append(fSlope.wrap, fRad.wrap);
-      card.appendChild(ends);
+      L.appendChild(ends);
     }
     // With no End view the long edges come out square. An End photo taken at an angle traces
     // as a skewed, wavy profile (on a customer's step pad, 2% of the deck reached the bed);
@@ -1004,10 +1287,12 @@
       var sc = o.section || {};
       var sec = document.createElement('div'); sec.id = 'cal-part-section';
       sec.style.cssText = 'display:flex;flex-wrap:wrap;gap:10px;margin:6px 0 4px;';
-      fSecRad = field('Long edge radius (mm) — no End view', 'cal-part-sec-radius', sc.radius_mm, { placeholder: 'sharp' });
-      fDraft = field('Side draft (°)', 'cal-part-sec-draft', sc.draft_deg, { placeholder: 'upright' });
+      fSecRad = field('Round the long top edges (mm)', 'cal-part-sec-radius', sc.radius_mm,
+                      { placeholder: 'sharp', hint: 'No End photo: their radius; empty = sharp.' });
+      fDraft = field('Taper the sides (°, 0 = straight up)', 'cal-part-sec-draft', sc.draft_deg,
+                     { placeholder: 'upright', hint: 'Leans the long sides in towards the top.' });
       sec.append(fSecRad.wrap, fDraft.wrap);
-      card.appendChild(sec);
+      L.appendChild(sec);
     }
 
     var flags = document.createElement('div'); flags.style.cssText = 'display:flex;flex-wrap:wrap;gap:0 16px;margin:4px 0 8px;';
@@ -1025,20 +1310,23 @@
       cOpenTop.wrap.style.display = walled ? 'flex' : 'none';
     }
     flags.append(cMirror.wrap, cOpenTop.wrap, cUpside.wrap);
-    card.appendChild(flags);
+    L.appendChild(flags);
     // The hole pattern of the mating part, until there is one.
     if(!p.views.pattern && nViews){
       var ph = document.createElement('div'); ph.id = 'cal-part-pattern-hint';
       ph.style.cssText = 'font-size:12px;color:#7f9aa5;line-height:1.45;margin:0 0 8px;';
       ph.textContent = '🔩 Hole pattern (optional): ' + PATTERN_NOTE + ' Select its outline on that photo, then 🧩 Use in 3D part → Hole pattern.';
-      card.appendChild(ph);
+      L.appendChild(ph);
     }
-    if(note) card.appendChild(v3);
+    if(note) (wide ? Rc : L).appendChild(v3);
 
     function num(el){ var v = parseFloat(el.value); return (isFinite(v) && v > 0) ? v : null; }
     upsideLabel();
     function sync(){
-      o.depth = num(fDepth.el); o.wall = num(fWall.el);
+      // 0 is kept: "solid, on purpose" (no more nagging); empty is "not decided yet".
+      var wv = parseFloat(fWall.el.value);
+      o.depth = num(fDepth.el); o.wall = (isFinite(wv) && wv > 0) ? wv : (fWall.el.value.trim() !== '' && wv === 0 ? 0 : null);
+      var wh = fWall.wrap.querySelector('.cal-part-hint'); if(wh) wh.textContent = wallHint(o);
       o.mirror = cMirror.el.checked; o.upside_down = cUpside.el.checked;
       if(cOpenTop.el.checked) o.open_side = 'top'; else delete o.open_side;
       var k = {};
@@ -1057,7 +1345,7 @@
         var c = parseFloat(cav.clr.el.value); o.clearance = (isFinite(c) && c >= 0) ? c : 0.4;
         o.cavity_depth = num(cav.dep.el);
       }
-      upsideLabel();
+      upsideLabel(); wallGate();
       job.savePart(); schedulePreview();
     }
     [fDepth.el, fWall.el, cMirror.el, cUpside.el, cOpenTop.el].concat(fKnown.map(function(f){ return f.el; }))
@@ -1068,7 +1356,7 @@
 
     var pv = document.createElement('div'); pv.id = 'cal-part-preview';
     pv.style.cssText = 'background:#0b1013;border:1px solid #22303a;border-radius:10px;min-height:120px;padding:6px;';
-    card.appendChild(pv);
+    (wide ? Rc : card).appendChild(pv);
     // On a phone the sticky footer holds only the one-line summary and the downloads: with the
     // fit, bed and hollow notes in it too it was 259 px of an 844 px screen, scrolling inside
     // itself, with the preview and the Known fields behind it. The notes scroll with the page.
@@ -1081,11 +1369,29 @@
 
     // Print bed: kept per viewer, not in the job — it is the printer's, not the part's.
     card.appendChild(bedRowEl());
+    // ✂ Split into pieces that fit the bed (calib.split.js): shown when the part is too big.
+    if(window.CalibSplit){
+      card.appendChild(window.CalibSplit.section({ opts: function(){ return J().part().opts; }, save: function(){ job.savePart(); },
+        preview: schedulePreview, info: function(){ return lastInfo; }, bed: bed, touch: touch,
+        buildOk: function(){ var b = document.getElementById('cal-part-build'); return !!b && !b.disabled; } }));
+    }
     // 📄 The holes on paper or a thin plate first (calib.fit.js).
     if(window.CalibFit && typeof window.CalibFit.checkSection === 'function'){
       var fcs = window.CalibFit.checkSection(); if(fcs) card.appendChild(fcs);
     }
 
+    // ✅ Job done comes after printing, so it sits under everything, by the downloads — not in
+    // the 3D bar beside Line up and Real size, before anything was downloaded.
+    if(window.CalibJobDone){
+      var jdr = document.createElement('div'); jdr.id = 'cal-part-after';
+      jdr.style.cssText = 'display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;margin:10px 0 0;font-size:12.5px;color:#9fb2bb;';
+      jdr.appendChild(document.createTextNode('After printing:'));
+      var jd = document.createElement('button'); jd.type = 'button'; jd.id = 'cal-part-jobdone'; jd.textContent = '✅ Job done — how did it go?';
+      jd.style.cssText = 'min-height:44px;padding:4px 12px;border-radius:8px;background:#151a1f;color:#cfe6ee;border:1px solid #29414c;font:600 12.5px Segoe UI,system-ui,sans-serif;cursor:pointer;';
+      jd.onclick = function(){ window.CalibJobDone.open(); };
+      jdr.appendChild(jd);
+      card.appendChild(jdr);
+    }
     // Status and downloads stay in sight at the bottom: on a phone the dialog is three
     // screens tall, and a refused build used to say why only at the very end of it.
     var foot = document.createElement('div'); foot.id = 'cal-part-foot';
@@ -1093,7 +1399,9 @@
     foot.style.cssText = 'position:sticky;bottom:calc(-1 * clamp(6px,3vw,18px));z-index:2;background:#11161a;margin:10px -16px 0;' +
       'padding:6px 16px 12px;border-top:1px solid #22303a;border-radius:0 0 14px 14px;';
     var st = document.createElement('div'); st.id = 'cal-part-status';
-    st.style.cssText = 'font-size:12.5px;line-height:1.45;color:#9fb2bb;min-height:18px;overflow:auto;max-height:' + (touch ? '22vh' : '30vh') + ';';
+    // On a phone the footer is one line plus the downloads (a refusal is also shown over the
+    // empty 3D view): 110-250 px of footer left little of an 844 px screen to scroll in.
+    st.style.cssText = 'font-size:12.5px;line-height:1.45;color:#9fb2bb;min-height:18px;overflow:auto;max-height:' + (narrow ? '4.4em' : '30vh') + ';';
     st.addEventListener('click', statusClick);
     foot.appendChild(st);
     var acts = document.createElement('div'); acts.style.cssText = 'display:flex;gap:9px;margin-top:8px;flex-wrap:wrap;';
@@ -1101,7 +1409,14 @@
     build.textContent = '🧊 Download STL';
     build.style.cssText = 'min-height:46px;padding:10px 20px;border-radius:10px;background:#00d4ff;color:#000;border:none;font-weight:700;font-size:15px;cursor:pointer;';
     build.title = 'An STL for the printer'; build.setAttribute('data-tip', build.title);
-    build.onclick = function(){ download('stl'); };
+    build.onclick = function(){
+      if(build.getAttribute('data-needs-wall')){ focusWall(); return; }
+      download('stl');
+    };
+    // Red, right above the button, while a heavy part would print solid and no wall was chosen.
+    var wallWarn = document.createElement('div'); wallWarn.id = 'cal-part-wall-warn';
+    wallWarn.style.cssText = 'display:none;margin-top:6px;font-size:12.5px;line-height:1.4;color:#ff8a7a;font-weight:600;';
+    foot.appendChild(wallWarn);
     acts.appendChild(build);
     // For CAD: a real solid with one face per flat side, which Fusion can edit — an STL comes
     // in as a mesh whose every triangle becomes its own face.
@@ -1113,6 +1428,7 @@
       bb.onclick = function(){ download(f[0]); };
       acts.appendChild(bb);
     });
+    if(window.CalibSplit) acts.appendChild(window.CalibSplit.zipButton(function(){ download('zip'); }));
     foot.appendChild(acts);
     card.appendChild(foot);
     schedulePreview();
@@ -1132,46 +1448,82 @@
     if(!a || !a.updated || !Array.isArray(a.bed_mm) || !(Number(a.bed_mm[0]) > 0) || !(Number(a.bed_mm[1]) > 0)) return null;
     return { bed: [Number(a.bed_mm[0]), Number(a.bed_mm[1])], name: a.name || '' };
   }
-  function bed(){
-    var pb = profileBed(); if(pb) return pb.bed;
+  // A bed typed in the Build dialog before it moved to 🎯 Printer fit (kept in this browser).
+  function storedBed(){
     try{
       var b = JSON.parse(localStorage.getItem(BED_KEY));
       if(Array.isArray(b) && Number(b[0]) > 0 && Number(b[1]) > 0) return [Number(b[0]), Number(b[1])];
+    }catch(e){}
+    return null;
+  }
+  function bed(){
+    var pb = profileBed(); if(pb) return pb.bed;
+    var sb = storedBed(); if(sb) return sb;
+    // The built-in Default's bed, as 🎯 Printer fit shows it.
+    try{
+      var a = window.CalibFit && window.CalibFit.active ? window.CalibFit.active() : null;
+      if(a && Array.isArray(a.bed_mm) && Number(a.bed_mm[0]) > 0 && Number(a.bed_mm[1]) > 0) return [Number(a.bed_mm[0]), Number(a.bed_mm[1])];
     }catch(e){}
     return [256, 256];
   }
   function setBed(b){ try{ localStorage.setItem(BED_KEY, JSON.stringify(b)); }catch(e){} }
   // The bed row: the printer profile's bed and a link to 🎯 Printer fit, or the two fields.
+  // The bed row: one line of text and a link to 🎯 Printer fit, the one place the bed is set.
+  // It used to be editable here too, and which of the two a build used was anyone's guess.
+  // Under it, the first-layer chamfer the STL gets, with a switch to leave it off this part.
   function bedRowEl(){
     var row = document.createElement('div'); row.id = 'cal-part-bedrow';
-    row.style.cssText = 'display:flex;flex-wrap:wrap;gap:10px;margin:8px 0 0;align-items:flex-end;';
-    var F = window.CalibFit, pb = profileBed();
-    if(pb){
-      var t = document.createElement('div'); t.id = 'cal-part-bed-profile';
-      t.style.cssText = 'flex:1 1 220px;font-size:12.5px;color:#9fb2bb;line-height:1.45;';
-      t.textContent = 'Print bed ' + pb.bed[0].toFixed(0) + ' × ' + pb.bed[1].toFixed(0) + ' mm, from the printer profile “' + pb.name + '”.';
-      row.appendChild(t);
-    }else{
-      var bd = bed();
-      var fx = field('Print bed width (mm)', 'cal-part-bed-x', bd[0]), fy = field('Print bed depth (mm)', 'cal-part-bed-y', bd[1]);
-      row.append(fx.wrap, fy.wrap);
-      var pos = function(el){ var v = parseFloat(el.value); return (isFinite(v) && v > 0) ? v : null; };
-      [fx.el, fy.el].forEach(function(el){
-        el.addEventListener('input', function(){
-          var bx = pos(fx.el), by = pos(fy.el);
-          if(bx && by){ setBed([bx, by]); if(lastInfo) showInfo(lastInfo, lastBad); }
-        });
-      });
-    }
+    row.style.cssText = 'display:flex;flex-direction:column;gap:2px;margin:8px 0 0;';
+    var F = window.CalibFit, pb = profileBed(), b = bed(), a = null;
+    try{ a = (F && typeof F.active === 'function') ? F.active() : null; }catch(e){}
+    var line = document.createElement('div'); line.style.cssText = 'display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px;';
+    var t = document.createElement('div'); t.id = 'cal-part-bed-profile';
+    t.style.cssText = 'flex:1 1 200px;font-size:12.5px;color:#9fb2bb;line-height:1.45;';
+    var from = pb ? '🎯 Printer fit: “' + pb.name + '”' : storedBed() ? 'set in this browser earlier' : '🎯 Printer fit: ' + ((a && a.name) || 'built-in Default');
+    t.textContent = 'Print bed ' + b[0].toFixed(0) + ' × ' + b[1].toFixed(0) + ' mm (' + from + ')';
+    line.appendChild(t);
     if(F && typeof F.open === 'function'){
-      var b = document.createElement('button'); b.type = 'button'; b.id = 'cal-part-fit-open'; b.textContent = '🎯 Printer fit';
-      b.title = 'Hole compensation, shrink and bed size of your printer, and the test coupon that measures them';
-      b.style.cssText = 'min-height:38px;padding:4px 12px;border-radius:8px;background:#151a1f;color:#cfe6ee;border:1px solid #29414c;' +
+      var ob = document.createElement('button'); ob.type = 'button'; ob.id = 'cal-part-fit-open'; ob.textContent = '🎯 Change printer fit';
+      ob.style.cssText = 'min-height:40px;padding:4px 12px;border-radius:8px;background:#151a1f;color:#cfe6ee;border:1px solid #29414c;' +
         'font:600 12.5px Segoe UI,system-ui,sans-serif;cursor:pointer;';
-      b.onclick = function(){ F.open(); };
-      row.appendChild(b);
+      ob.onclick = function(){ F.open(); };
+      line.appendChild(ob);
     }
+    row.appendChild(line);
+    // The first-layer chamfer (fit_profile bed_chamfer_mm): the profile's size, off per part.
+    var c = a && a.bed_chamfer_mm != null && isFinite(Number(a.bed_chamfer_mm)) ? Number(a.bed_chamfer_mm)
+          : (F && F.DEFAULTS ? F.DEFAULTS.bed_chamfer_mm : 0.4);
+    var job = J(), o = job ? job.part().opts : {};
+    var ch = document.createElement('label'); ch.id = 'cal-part-chamfer';
+    ch.style.cssText = 'display:flex;gap:8px;align-items:center;font-size:12.5px;color:#cde;min-height:44px;cursor:pointer;';
+    var cb = document.createElement('input'); cb.type = 'checkbox'; cb.id = 'cal-part-chamfer-on';
+    cb.style.cssText = 'width:20px;height:20px;margin:0;flex:none;';
+    var ct = document.createElement('span'); ct.id = 'cal-part-chamfer-text';
+    if(c > 0){
+      cb.checked = !o.no_chamfer;
+      cb.onchange = function(){ if(cb.checked) delete o.no_chamfer; else o.no_chamfer = true; job.savePart(); chamferLine(); schedulePreview(); };
+      ch.append(cb, ct);
+    }else{
+      ch.appendChild(ct);
+    }
+    ch.setAttribute('data-chamfer-mm', String(c));
+    row.appendChild(ch);
+    var hint = document.createElement('div'); hint.style.cssText = 'font-size:11.5px;color:#7f9aa5;line-height:1.4;margin:-4px 0 0 28px;';
+    hint.textContent = 'A small 45° edge where the STL touches the bed: the squashed first layer then leaves holes and edges true. The size is set in 🎯 Printer fit.';
+    row.appendChild(hint);
+    setTimeout(chamferLine, 0);
     return row;
+  }
+  // The chamfer line's words: the profile's size, and what the last preview says it can cut
+  // (thin parts get less: solid_export.bed_chamfer_plan cuts it back in 0.1 mm steps).
+  function chamferLine(){
+    var ch = document.getElementById('cal-part-chamfer'), ct = document.getElementById('cal-part-chamfer-text'); if(!ch || !ct) return;
+    var c = Number(ch.getAttribute('data-chamfer-mm')) || 0, cb = document.getElementById('cal-part-chamfer-on');
+    if(!(c > 0)){ ct.textContent = 'First-layer chamfer: off (set it in 🎯 Printer fit)'; return; }
+    var on = !cb || cb.checked, got = lastInfo && lastInfo.bed_chamfer_mm != null ? Number(lastInfo.bed_chamfer_mm) : null;
+    ct.textContent = on ? 'First-layer chamfer ' + c.toFixed(1) + ' mm on the STL' +
+                          (got != null && got < c - 0.01 ? ' — cut at ' + got.toFixed(1) + ' mm: the part is thin at the bed' : '')
+                        : 'First-layer chamfer: off for this part';
   }
   // A printer profile saved or chosen while the dialog is open: its bed, and a new preview
   // (body() sends its hole compensation and shrink).
@@ -1216,29 +1568,100 @@
   }
   // A build's result: all in the footer on a desktop, or summary there and notes below on a
   // phone, with a link to them.
+  // Notes that need doing something (⚠) go first, then what is only for information. On a
+  // desktop they sat in the footer one after another, about 200 px of it for good: the footer
+  // now shows two lines of them and "Details (n) ▾" opens the rest (still in the page, so a
+  // search or a screen reader finds them).
+  // The notes in two groups. They were one block — "Hollow… Flattened the face… Cut 2 sized
+  // holes… Added a boss…" and then an amber note about the STL reading as a mirror image —
+  // about 290 of a 900 px desktop once opened. Now "To check" holds only what may need doing
+  // (⚠, the bed, a solid block, a raised face), always in sight; "What was done" is a short
+  // list, folded.
+  // Two views disagreeing on a size ("Width: Top 164.6, End 175.7 mm — Use End") is a choice
+  // to make, so it is in sight too.
+  function toCheck(t){ return t.indexOf('⚠') >= 0 || /data-(bed|solid-hint|raised|pinned|use-axis)=/.test(t); }
+  function sortNotes(notes){
+    return notes.filter(toCheck).concat(notes.filter(function(t){ return !toCheck(t); }));
+  }
+  var LI = 'margin:0 0 2px 1.1em;padding:0;';
+  function notesHtml(notes){
+    var chk = notes.filter(toCheck), done = notes.filter(function(t){ return !toCheck(t); });
+    var h = '';
+    if(chk.length){
+      h += '<div data-notes-check="1" style="margin:4px 0 2px;"><b style="color:#f3c969;">To check</b>' +
+           '<ul style="margin:2px 0 0;padding:0;">' + chk.map(function(t){ return '<li style="' + LI + '">' + t + '</li>'; }).join('') + '</ul></div>';
+    }
+    if(done.length){
+      h += '<button type="button" data-more-notes="1" aria-expanded="' + (notesOpen ? 'true' : 'false') + '" style="background:none;border:none;padding:6px 0;min-height:32px;' +
+           'color:#9fd3ff;font:600 12.5px Segoe UI,system-ui,sans-serif;text-decoration:underline;cursor:pointer;">' +
+           'What was done (' + done.length + ') ' + (notesOpen ? '▴' : '▾') + '</button>' +
+           '<div id="cal-part-notes-wrap" style="' + (notesOpen ? '' : 'max-height:0;overflow:hidden;') + '">' +
+           '<ul style="margin:0;padding:0;">' + done.map(function(t){ return '<li style="' + LI + '">' + t + '</li>'; }).join('') + '</ul></div>';
+    }
+    return h;
+  }
+  var notesOpen = false;
   function showInfo(info, bad, prefix){
     var d = describeParts(info), pre = prefix || '';
-    if(!split || !d.notes.length){ setStatus(pre + d.summary.concat(d.notes).join('<br>'), bad); return; }
-    var n = d.notes.length;
-    setStatus(pre + d.summary.join('<br>') + ' · <button type="button" data-notes="1" style="background:none;border:none;padding:4px 2px;' +
+    d.notes = sortNotes(d.notes);
+    if(!split || !d.notes.length){ setStatus(pre + d.summary.join('<br>') + notesHtml(d.notes), bad); return; }
+    var nchk = d.notes.filter(toCheck).length;
+    setStatus(pre + d.summary.join('<br>') + ' · <button type="button" data-notes="1" style="background:none;border:none;padding:10px 4px;min-height:44px;' +
               'color:#9fd3ff;font:600 12.5px Segoe UI,system-ui,sans-serif;text-decoration:underline;cursor:pointer;">' +
-              (bad ? '⚠ ' : '') + n + ' note' + (n === 1 ? '' : 's') + ' ▾</button>', bad, d.notes.join('<br>'));
+              (nchk ? '⚠ ' + nchk + ' to check ▾' : d.notes.length + ' note' + (d.notes.length === 1 ? '' : 's') + ' ▾') + '</button>',
+              bad, notesHtml(d.notes));
   }
   // The status, and the notes block below the preview, share one set of buttons.
   function statusClick(e){
     var b = e.target && e.target.closest ? e.target.closest('button') : null; if(!b) return;
-    if(b.hasAttribute('data-notes')){
+    if(b.hasAttribute('data-more-notes')){
+      notesOpen = !notesOpen;
+      var w = b.parentNode && b.parentNode.querySelector('#cal-part-notes-wrap');
+      if(w){ w.style.maxHeight = notesOpen ? '' : '0'; w.style.overflow = notesOpen ? '' : 'hidden'; }
+      b.textContent = b.textContent.replace(/[▾▴]$/, notesOpen ? '▴' : '▾');
+      b.setAttribute('aria-expanded', notesOpen ? 'true' : 'false');
+    }
+    else if(b.hasAttribute('data-notes')){
       var nb = document.getElementById('cal-part-notes');
       try{ if(nb) nb.scrollIntoView({ block: 'start', behavior: 'smooth' }); }catch(err){}
     }
     else if(b.hasAttribute('data-use-axis')) useView(b.getAttribute('data-use-axis'), b.getAttribute('data-role'));
+    else if(b.hasAttribute('data-split') && window.CalibSplit) window.CalibSplit.action(b.getAttribute('data-split'));
     else if(b.hasAttribute('data-match')) matchScale(b.getAttribute('data-match'), parseFloat(b.getAttribute('data-f')), b.getAttribute('data-note') || '');
+    else if(b.hasAttribute('data-fit-photo')) matchScale(b.getAttribute('data-fit-photo'), parseFloat(b.getAttribute('data-f')), b.getAttribute('data-note') || '');
+    else if(b.hasAttribute('data-rescale')) rescalePhoto(b.getAttribute('data-rescale'));
+    else if(b.hasAttribute('data-solid')){
+      var how = b.getAttribute('data-solid');
+      if(how === 'hollow'){
+        var w = document.getElementById('cal-part-wall');
+        if(w){ w.value = '3'; w.dispatchEvent(new Event('input', { bubbles: true })); w.dispatchEvent(new Event('change', { bubbles: true })); }
+        setStatus('Made it a hollow cover with 3 mm walls, open underneath — the preview is updating.');
+      }else if(how === 'anyway'){
+        solidOk = true; wallGate(); download(b.getAttribute('data-fmt') || 'stl');
+      }
+    }
+  }
+  // A solid part over about 1 kg is almost never what a cover job wants: a Top + Side cover
+  // came out a 14.6 kg block with Download STL as the bright button, a multi-week print. The
+  // first download of one asks, with the fix one tap away; "Download solid anyway" goes on.
+  var SOLID_ASK_G = 1000, solidOk = false;
+  function solidAsk(fmt){
+    var i = lastInfo;
+    if(solidOk || o3().wall === 0 || !i || !(i.volume_mm3 > 0) || i.kind === 'shell' || i.wall_mm) return false;
+    var g = i.volume_mm3 / 1000 * 1.2;
+    if(g <= SOLID_ASK_G) return false;
+    var days = Math.max(1, Math.round(g / 12 / 24));          // ~12 g an hour, printed solid
+    setStatus('<b>This prints solid: ' + (g / 1000).toFixed(1) + ' kg of plastic, about ' + days + ' day' + (days === 1 ? '' : 's') +
+      ' on the printer.</b> A cover only needs a 3 mm shell.<br>' +
+      '<button type="button" data-solid="hollow" style="' + SBTN + 'background:#00d4ff;color:#000;border:none;">Make it a hollow cover (3 mm wall)</button>' +
+      '<button type="button" data-solid="anyway" data-fmt="' + esc(fmt) + '" style="' + SBTN + '">Download it solid anyway</button>', true);
+    return true;
   }
   // While the part cannot be built every download is off, and looks it: STEP and OBJ stayed
   // live on a refused build (a click flashed "Building…" and put the same text back), and the
   // disabled STL kept opacity 1 and a pointer, so it looked as live as before.
   function setDownloads(on){
-    ['cal-part-build', 'cal-part-build-step', 'cal-part-build-obj'].forEach(function(id){
+    ['cal-part-build', 'cal-part-build-step', 'cal-part-build-obj', 'cal-part-build-zip'].forEach(function(id){
       var b = document.getElementById(id); if(!b) return;
       b.disabled = !on;
       b.style.opacity = on ? '' : '0.45';
@@ -1256,9 +1679,18 @@
   function fitLine(f){
     var views = (J() && J().part) ? J().part().views : {};
     var from = LABEL[f.setter] || (f.setter === 'known' ? 'typed' : f.setter === 'depth' ? 'depth' : String(f.setter));
+    // Which to trust, said: "using Side (±3 mm, ruler, shot square-on); Top is ±17 mm (squared
+    // up from an angled photo, lens estimated)". Only where both views carry their ±.
+    var sv = views[f.setter], ov = views[f.view], why = '';
+    if(sv && ov && Number(sv.pm_rel) > 0 && Number(ov.pm_rel) > 0){
+      why = ' (±' + Math.max(0.1, sv.pm_rel * f.want_mm).toFixed(1) + ' mm' + (sv.pm_why ? ', ' + esc(sv.pm_why) : '') + '); ' +
+            esc(LABEL[f.view] || f.view) + ' is ±' + Math.max(0.1, ov.pm_rel * f.have_mm).toFixed(1) + ' mm' +
+            (ov.pm_why ? ' (' + esc(ov.pm_why) + ')' : '');
+    }
+    var auto = (J() && J().part) ? autoSource(J().part(), J().part().opts) : {};
     var line = esc(CAP[f.axis] || f.axis) + ': ' + esc(from) + ' ' + Number(f.want_mm).toFixed(1) + ' mm, ' +
       esc(LABEL[f.view] || f.view) + ' ' + Number(f.have_mm).toFixed(1) + ' mm (' + Math.abs(f.pct).toFixed(1) + '% apart) — using ' +
-      (f.setter === 'known' ? 'your number' : esc(from)) +
+      (f.setter === 'known' ? 'your number' : esc(from)) + why +
       // The views can still trim a typed size where they meet (30° ends: 698.7 for 700).
       (f.setter === 'known' && f.final_mm != null ? '; the views trim it to ' + Number(f.final_mm).toFixed(1) + ' mm' : '') +
       (f.kind === 'rescale' ? ' (the ' + esc(LABEL[f.view] || f.view) + ' view was rescaled as a whole)' : '');
@@ -1271,7 +1703,8 @@
       var tip = 'Use ' + LABEL[f.view] + '’s ' + f.axis + ': ' + LABEL[f.setter] + ' is stretched to ' + Number(f.have_mm).toFixed(1) +
         ' mm in ' + f.axis + (other ? ', its ' + other + ' stays as measured' : '');
       line += ' · <button type="button" data-use-axis="' + esc(f.axis) + '" data-role="' + esc(f.view) + '" title="' + esc(tip) +
-        '" aria-label="' + esc(tip) + '" style="' + SBTN + '">Use ' + esc(LABEL[f.view]) + '’s ' + esc(f.axis) + '</button>';
+        '" aria-label="' + esc(tip) + '" style="' + SBTN + '">' +
+        (auto[f.axis] === f.setter ? 'Use ' + esc(LABEL[f.view]) + ' instead' : 'Use ' + esc(LABEL[f.view]) + '’s ' + esc(f.axis)) + '</button>';
     }
     return line;
   }
@@ -1289,16 +1722,26 @@
     if(!t || !(info.kind === 'shell' || info.wall_mm) || t.ruler === false || Number(t.plane_mm)) return '';
     var h = info.size_mm && info.size_mm[2] > 0 ? Number(info.size_mm[2]).toFixed(0) : null;
     return '📐 Hollow cover: from above, the Top outline is its lower edge. If the ruler lay on the deck, the Top reads short — ' +
-      'open the Top photo, 📐 → Measuring a raised face → ' + (h ? '−' + h + ' mm' : 'minus the height') +
+      'open the Top photo, 📐 → “Measuring a face above or below the ruler?” → ' + (h ? '−' + h + ' mm' : 'minus the height') +
       '; this view follows it.';
+  }
+  // How much plastic, as a weight anyone can judge: "3600 cm³ ≈ 4.3 kg if printed solid".
+  // ~1.2 g/cm³ sits between ASA (1.07) and PETG/PLA (1.24-1.27); a slicer's infill prints less.
+  function plastic(mm3){
+    var cm3 = mm3 / 1000, g = cm3 * 1.2;
+    return cm3.toFixed(cm3 < 100 ? 1 : 0) + ' cm³ ≈ ' + (g >= 1000 ? (g / 1000).toFixed(1) + ' kg' : g.toFixed(0) + ' g') + ' of plastic';
   }
   // The result in words, as {summary, notes}: the Part line, then everything else.
   function describeParts(info){
     var head = [], lines = [];
     if(info.size_mm){
       head.push('Part: <b>' + info.size_mm.map(function(v){ return v.toFixed(1); }).join(' × ') + ' mm</b>' +
-        (info.volume_mm3 ? ' · ' + (info.volume_mm3 / 1000).toFixed(1) + ' cm³' : ''));
-      var bl = bedLine(info.size_mm);
+        (info.volume_mm3 ? ' · ' + plastic(info.volume_mm3) : ''));
+      // The server's own plan where it has one for this bed (calib.split.js), else the estimate.
+      var sb = window.CalibSplit ? window.CalibSplit.bedLine(info, bed()) : null;
+      var bl = sb != null ? sb : bedLine(info.size_mm);
+      var chip = window.CalibSplit ? window.CalibSplit.headChip(info, bed()) : '';
+      if(chip) head[head.length - 1] += ' · ' + chip;
       if(bl) lines.push('<span data-bed="1" style="color:#f3c969;">' + esc(bl) + '</span>');
     }
     // A fit over 3% also comes back as a warning in prose; its line already says it once.
@@ -1319,10 +1762,19 @@
         .filter(Boolean).join(', ') + ' (typed — no Side view).');
     }
     (info.warnings || []).forEach(function(w){ if(!fitWarn[w]) lines.push('⚠️ ' + esc(w)); });
+    // A rubbing's hole on one of the view's own holes: both are cut (calib.holes.js says how to fix it).
+    if(H() && typeof H().overlaps === 'function') H().overlaps(info).forEach(function(ov){ lines.push('⚠️ ' + esc(ov.text)); });
     if(info.warnings_more) lines.push('⚠️ And ' + Number(info.warnings_more) + ' more: see the preview.');
     var flat = !bedBad(info);
     if(info.note){
-      lines.push(esc(flat ? info.note : info.note.replace(/ — ready to print \(no supports\)/g, ' — not ready to print (the deck is not flat)')));
+      // The server joins its notes into one string; each is its own line in "What was done".
+      var nt = flat ? info.note : info.note.replace(/ — ready to print \(no supports\)/g, ' — not ready to print (the deck is not flat)');
+      nt.split(/(?<=[.!])\s+(?=[A-Z📐⚠])/).forEach(function(x){ if(x.trim()) lines.push(esc(x.trim())); });
+    }
+    // A solid block of half a litre or more is almost never what a cover job wants.
+    if(info.volume_mm3 > 500000 && !info.wall_mm && info.kind !== 'shell'){
+      lines.push('<span data-solid-hint="1" style="' + NOTE + '">A cover or shell? Type a wall thickness in “Make it a shell”, e.g. 3 mm — ' +
+                 'printed solid this is ' + esc(plastic(info.volume_mm3)) + '.</span>');
     }
     var rf = raisedFaceNote(info);
     if(rf) lines.push('<span data-raised="1" style="' + NOTE + '">' + esc(rf) + '</span>');
@@ -1343,9 +1795,8 @@
     if(info.plate_down){
       // Seen from above, a part turned deck-down shows its underside, which reads as a mirror
       // image of the Top — and a user "fixed" that with the flip buttons, mirroring the part.
-      lines.push('<span data-stl-turned="1" style="' + NOTE + '">The STL is turned deck-down for the printer: looked at from above ' +
-                 'it shows its underside, so it reads as a mirror image — it is the same part. 📐 STEP and OBJ come ' +
-                 'the way the part sits (Z up), as the preview shows it; use STEP in Fusion.</span>');
+      lines.push('<span data-stl-turned="1">STL turned deck-down for the printer (from above it shows its underside; same part). ' +
+                 '📐 STEP and OBJ come Z up, as the preview shows; use STEP in Fusion.</span>');
     }
     return { summary: head, notes: lines };
   }
@@ -1396,9 +1847,46 @@
     // one whole photo to the other moves the size that ruler measured right.
     if(off > 0.05){
       out += '<br><span data-raised="1" style="' + NOTE + '">Ruler on a different face from the outline (on the deck of a cover traced at its ' +
-        'base)? Instead of matching, open that photo and use 📐 → Measuring a raised face.</span>';
+        'base)? Instead of matching, open that photo and use 📐 → “Measuring a face above or below the ruler?”.</span>';
     }
     return out;
+  }
+  // A refusal between two views can be the photo's scale, not the photo (a misread marker read
+  // a 900 mm Side as 230 mm): open that photo to set its scale again, or — past MATCH_LIMIT,
+  // where no Match button is offered — scale that photo to the other view's size outright,
+  // saying that this is what it does.
+  function photoButtons(d){
+    if(!d || !d.view) return '';
+    var views = (J() && J().part) ? J().part().views : {}, v = views[d.view];
+    if(!v) return '';
+    var V = LABEL[d.view] || d.view, out = '<br><button type="button" data-rescale="' + esc(d.view) + '" style="' + SBTN + '">📐 Re-scale the ' +
+      esc(V) + ' photo</button>';
+    var off = d.have_mm > 0 && d.want_mm > 0 ? Math.abs(d.have_mm / d.want_mm - 1) : 0;
+    if(off >= MATCH_LIMIT && !d.setter_pinned){
+      var f = d.want_mm / d.have_mm, S = LABEL[d.setter];
+      out += '<button type="button" data-fit-photo="' + esc(d.view) + '" data-f="' + f.toFixed(5) + '" data-note="' +
+        esc('scaled to ' + (S ? 'the ' + S + '’s ' : 'the typed ') + d.axis + ' (its photo’s scale was off)') + '" style="' + SBTN + '">Scale the ' +
+        esc(V) + ' photo to ' + esc(S ? 'the ' + S + '’s ' : 'your ') + Number(d.want_mm).toFixed(0) + ' mm ' + esc(d.axis) + '</button>';
+    }
+    return out;
+  }
+  function rescalePhoto(role){
+    var job = J(), v = job && job.part().views[role]; if(!v) return;
+    var here = job.photoId ? job.photoId() : null;
+    function go(){
+      var o = overlay(); if(o && o._openScalePanel) o._openScalePanel(true);
+      toast('Set the ' + LABEL[role] + ' photo’s scale again (a ruler or tape along the part), then 🧩 Build 3D part.', 8000);
+    }
+    if(v.source && v.source === here){ close(); go(); return; }
+    var ph = (job.photos ? job.photos() : []).filter(function(x){ return (x.roles || []).indexOf(role) >= 0; })[0];
+    if(!ph || !job.openView){ setStatus('The ' + LABEL[role] + ' view’s photo is not in this job any more — open it and set its scale, then use it as the ' + LABEL[role] + ' again.', true); return; }
+    close(); job.openView(ph.i);
+    var t0 = Date.now();
+    (function wait(){
+      var o = overlay();
+      if(J().photoId && J().photoId() === v.source && o && o.img && o.img.naturalWidth > 0){ setTimeout(go, 400); return; }
+      if(Date.now() - t0 < 10000) setTimeout(wait, 200); else go();
+    })();
   }
   // A refusal quotes the sizes as the builder measured them, after squaring each view; a view
   // that was turned reads differently from its row (181.4 mm on the row, refused at 185.2).
@@ -1414,41 +1902,67 @@
     return out.length ? '<br><span style="' + NOTE + '">' + out.join('<br>') + '</span>' : '';
   }
 
+  // The refusal over the empty 3D view ('' hides it).
+  function msg3d(html){
+    var m = document.getElementById('cal-part-3d-msg'); if(!m) return;
+    m.innerHTML = html || ''; m.style.display = html ? '' : 'none';
+  }
+  var lastPv = null, pvAbort = null;
+  function splitFailed(msg){ if(window.CalibSplit && window.CalibSplit.failed) window.CalibSplit.failed(msg); }
   function runPreview(){
     var pv = document.getElementById('cal-part-preview'); if(!pv) return;
     var my = ++seq;
     var b = body(true);
-    if(!Object.keys(b.views).length){ pv.innerHTML = ''; lastInfo = null; setDownloads(false); setStatus('Assign at least one outline to a view first.'); return; }
+    // A newer preview replaces the one in flight: each − / + on a split cut used to queue a
+    // full build behind the last (20 s each on a long cover), so the server fell behind.
+    if(pvAbort){ try{ pvAbort.abort(); }catch(e){} pvAbort = null; }
+    if(!Object.keys(b.views).length){ pv.innerHTML = ''; lastInfo = null; setDownloads(false); setStatus('Assign at least one outline to a view first.'); splitFailed('Assign an outline to a view first — no pieces yet.'); return; }
     // One view and no size for what it cannot show: the server can only refuse, so don't ask.
     var p = J().part(), lack = needsDepth(p.views, p.opts);
     if(lack){
-      pv.innerHTML = ''; lastInfo = null; mesh3d = null; draw3d(); setDownloads(false);
+      pv.innerHTML = ''; lastInfo = null; lastPv = null; mesh3d = null; draw3d(); setDownloads(false); msg3d('');
       setStatus('Type the part’s ' + esc(lack) + ' (or add a ' + esc(ASK_FOR[lack]) + ' view) to see it.', false);
+      splitFailed('Type the part’s ' + lack + ' first — then the pieces are worked out.');
       return;
     }
-    fetch(apiUrl('api/export/part'), { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(b) })
+    var ac = (typeof AbortController === 'function') ? new AbortController() : null;
+    pvAbort = ac;
+    fetch(apiUrl('api/export/part'), { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(b), signal: ac ? ac.signal : undefined })
       .then(function(r){ return readJson(r, 'The server could not build a preview.'); })
       .then(function(j){
         if(my !== seq) return;                      // a newer preview is on its way
         if(!j || !j.ok){
-          pv.innerHTML = ''; lastInfo = null;
+          pv.innerHTML = ''; lastInfo = null; lastPv = null;
           mesh3d = null; draw3d();                  // the last part is not what would download
-          setStatus(esc((j && j.error) || 'Could not build the part.') + measuredLine(j) +
-                    matchButtons(mismatchOf(j), j && j.measured_mm), true);
+          var refused = esc((j && j.error) || 'Could not build the part.') + measuredLine(j) +
+                        matchButtons(mismatchOf(j), j && j.measured_mm) + photoButtons(mismatchOf(j));
+          setStatus(refused, true);
+          msg3d(refused);
           setDownloads(false);
           if(H()) H().refresh();
+          if(window.CalibSplit) window.CalibSplit.refresh(null);
           return;
         }
         setDownloads(true);
+        msg3d('');
         lastInfo = j.info || {}; lastBad = !!(lastInfo.warnings && lastInfo.warnings.length);
+        lastPv = j.preview || null;
         drawPreview(pv, j.preview, lastInfo);
-        mesh3d = (j.preview && j.preview.mesh) || null;
+        // With ✂ Split on, the pieces pulled apart in alternating colours (calib.split.js).
+        mesh3d = (window.CalibSplit && window.CalibSplit.mesh(j.preview, lastInfo)) || (j.preview && j.preview.mesh) || null;
         view3d.fit = null;                          // a new part: fit the view to it again
         draw3d();
         showInfo(lastInfo, lastBad);
+        wallGate();
         if(H()) H().refresh();                      // each hole's cut size, the spacings' after
+        if(window.CalibSplit) window.CalibSplit.refresh(lastInfo);
+        patternWhere(); chamferLine();
       })
-      .catch(function(e){ if(my === seq){ setDownloads(false); setStatus('Preview needs the server (' + esc(e.message) + ').', true); } });
+      .catch(function(e){
+        if(my !== seq || (e && e.name === 'AbortError')) return;
+        setDownloads(false); setStatus('Preview needs the server (' + esc(e.message) + ').', true);
+        splitFailed('Could not reach the server — the pieces were not updated.');
+      });
   }
 
   // ---- the 3D view: a small canvas renderer, no library ------------------------------------
@@ -1501,8 +2015,9 @@
                                                        H / (2 * Math.max(-plo[1], phi[1], 1e-6)))
                         : view3d.zoom * 0.46 * Math.min(W, H) / R;
     var L = [-0.45, 0.6, -0.66], Ln = Math.hypot(L[0], L[1], L[2]); L = [L[0] / Ln, L[1] / Ln, L[2] / Ln];
-    var list = [];
+    var list = [], tag = null;                                // tag: a split piece's face colour
     for(i = 0; i < F.length; i++){
+      tag = m.fp ? m.fp[i] : null;
       var a = P[F[i][0]], b = P[F[i][1]], d = P[F[i][2]];
       var e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]], e2 = [d[0] - a[0], d[1] - a[1], d[2] - a[2]];
       var n = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
@@ -1527,12 +2042,13 @@
         push(da, bd, d, lit, depth + 1); push(ab, bd, da, lit, depth + 1);
         return;
       }
-      list.push([(a[2] + b[2] + d[2]) / 3, a, b, d, lit]);
+      list.push([(a[2] + b[2] + d[2]) / 3, a, b, d, lit, tag]);
     }
     function mid(p, q){ return [(p[0] + q[0]) / 2, (p[1] + q[1]) / 2, (p[2] + q[2]) / 2]; }
     list.sort(function(p, q){ return q[0] - p[0]; });
     for(i = 0; i < list.length; i++){
-      var t = list[i], col = 'rgb(' + Math.round(25 + 110 * t[4]) + ',' + Math.round(55 + 170 * t[4]) + ',' + Math.round(70 + 175 * t[4]) + ')';
+      var t = list[i], col = (t[5] != null && window.CalibSplit) ? window.CalibSplit.faceRGB(t[5], t[4])
+        : 'rgb(' + Math.round(25 + 110 * t[4]) + ',' + Math.round(55 + 170 * t[4]) + ',' + Math.round(70 + 175 * t[4]) + ')';
       g.beginPath();
       g.moveTo(W / 2 + t[1][0] * sc, H / 2 - t[1][1] * sc);
       g.lineTo(W / 2 + t[2][0] * sc, H / 2 - t[2][1] * sc);
@@ -1663,18 +2179,28 @@
       out.push('<path data-pattern-outline="' + tgt + '" d="' + path(fo.pattern, panels[tgt]) +
         '" fill="none" stroke="#c39bff" stroke-width="1.2" stroke-dasharray="4 3"/>');
     }
+    // Labels of holes at (nearly) the same spot — a rubbing's P1 on the Top's hole 1 — were
+    // drawn on top of each other: each label takes the first corner round its hole that no
+    // label already holds.
+    var taken = [];
+    function free(x, y, w){ return !taken.some(function(r){ return x < r[0] + r[2] && x + w > r[0] && y < r[1] + 13 && y + 13 > r[1]; }); }
     fs.forEach(function(f){
       var pn = panels[f.role];
       if(!pn || !isFinite(f.u) || !isFinite(f.v)) return;
       var sx = pad + (pn[0] + f.u) * k, sy = pad + 14 + (pn[1] + pn[3] - f.v) * k;
       var pat = f.src === 'pattern', txt = (pat ? 'P' : '') + (f.i + 1), w = 7 + 4 * txt.length;
+      var spots = [[sx + 3, sy - 15], [sx + 3, sy + 2], [sx - 3 - w, sy - 15], [sx - 3 - w, sy + 2]];
+      var at = spots.filter(function(q){ return free(q[0], q[1], w); })[0] || spots[0];
+      taken.push([at[0], at[1], w]);
       out.push('<g data-hole-num="' + f.role + ':' + (pat ? 'pattern' : 'view') + ':' + f.i + '">' +
-        '<rect x="' + (sx + 3).toFixed(1) + '" y="' + (sy - 15).toFixed(1) + '" width="' + w + '" height="13" rx="6" fill="' +
+        '<rect x="' + at[0].toFixed(1) + '" y="' + at[1].toFixed(1) + '" width="' + w + '" height="13" rx="6" fill="' +
         (pat ? '#3b2a57' : '#10303a') + '" stroke="' + (pat ? '#c39bff' : '#9fe6c2') + '" stroke-width="0.8" opacity="0.92"/>' +
-        '<text x="' + (sx + 3 + w / 2).toFixed(1) + '" y="' + (sy - 5).toFixed(1) + '" fill="' + (pat ? '#e2d2ff' : '#9fe6c2') +
+        '<text x="' + (at[0] + w / 2).toFixed(1) + '" y="' + (at[1] + 10).toFixed(1) + '" fill="' + (pat ? '#e2d2ff' : '#9fe6c2') +
         '" font-size="10" font-weight="700" text-anchor="middle" font-family="Segoe UI,system-ui,sans-serif">' + esc(txt) + '</text>' +
         '<circle cx="' + sx.toFixed(1) + '" cy="' + sy.toFixed(1) + '" r="1.6" fill="' + (pat ? '#c39bff' : '#9fe6c2') + '"/></g>');
     });
+    // ✂ Where the part is cut (calib.split.js).
+    if(window.CalibSplit) out.push(window.CalibSplit.svgCuts(info, vws, panels, k, pad));
     out.push('</svg>');
     host.innerHTML = out.join('');
   }
@@ -1682,8 +2208,9 @@
   function download(fmt){
     var btn = document.getElementById(fmt === 'stl' ? 'cal-part-build' : 'cal-part-build-' + fmt);
     if(btn && btn.disabled) return;
+    if((fmt === 'stl' || fmt === 'zip') && solidAsk(fmt)) return;
     var b = body(false);
-    if(fmt === 'step' || fmt === 'obj') b.format = fmt;
+    if(fmt === 'step' || fmt === 'obj' || fmt === 'zip') b.format = fmt;
     if(!Object.keys(b.views).length){ setStatus('Assign at least one outline to a view first.', true); return; }
     setStatus('Building…');
     fetch(apiUrl('api/export/part'), { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(b) })
@@ -1703,14 +2230,15 @@
           var a = document.createElement('a'); a.download = name; a.href = URL.createObjectURL(blob); a.click();
           setTimeout(function(){ URL.revokeObjectURL(a.href); }, 1000);
           var tip = fmt === 'step' ? '<br>Open it in Fusion (or any CAD program) as a solid body — each flat side is one face you can press-pull or fillet.'
-                  : fmt === 'obj' ? '<br>In Fusion: Insert Mesh, then Convert Mesh — each flat side comes in as one face. STEP needs no converting.' : '';
+                  : fmt === 'obj' ? '<br>In Fusion: Insert Mesh, then Convert Mesh — each flat side comes in as one face. STEP needs no converting.'
+                  : fmt === 'zip' ? '<br>Unzip it: one STL per piece (each laid on the bed), the joints, and ASSEMBLY.txt — the order and how to glue them.' : '';
           showInfo(info, false, '✓ Saved ' + esc(name) + tip + '<br>');
         });
       })
       // Worded apart from the preview's status, so the click visibly got an answer.
       .catch(function(e){
-        setStatus('<b>Download refused</b> — ' + esc(e.message) +
-                  matchButtons(mismatchOf({ error: e.message, detail: e.detail })), true);
+        var mm = mismatchOf({ error: e.message, detail: e.detail });
+        setStatus('<b>Download refused</b> — ' + esc(e.message) + matchButtons(mm) + photoButtons(mm), true);
       });
   }
 
@@ -1723,5 +2251,7 @@
                          _rules: { bedLine: bedLine, fitsBed: fitsBed, assignWarning: assignWarning, mismatchOf: mismatchOf,
                                    viewSize: viewSize, missingNote: missingNote, describe: describe,
                                    describeParts: describeParts, matchButtons: matchButtons, needsDepth: needsDepth,
-                                   measuredLine: measuredLine } };
+                                   measuredLine: measuredLine, photoButtons: photoButtons, plastic: plastic,
+                                   viewsLine: viewsLine, patternShift: patternShift, wantsShell: wantsShell,
+                                   wallHint: wallHint, autoSource: autoSource, notesHtml: notesHtml } };
 })();

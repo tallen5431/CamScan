@@ -16,7 +16,7 @@ between them are smoothed to remove the pixel staircase, and vertices are spent 
 curvature is high and saved on straight runs — so curves read smooth, sharp corners
 aren't chorded across, and the result stays light enough to edit by hand.
 """
-from typing import List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 import math
 
 import cv2
@@ -85,6 +85,7 @@ def auto_outline_full(
     want_holes: bool = True,
     min_hole_frac: float = 0.004,
     roi: Optional[Sequence[float]] = None,
+    min_hole_d_px: Optional[float] = None,
     edge_snap: bool = True,
     fg_points: Optional[Sequence[Sequence[float]]] = None,
     bg_points: Optional[Sequence[Sequence[float]]] = None,
@@ -128,7 +129,9 @@ def auto_outline_full(
                 continue
         return out
     box = _box_in_crop(roi, ox, oy, crop, img_bgr)
-    seg = _segment(crop, seed2, excl2, downscale_to, _shift(fg_points), _shift(bg_points), box=box)
+    keep: Dict[str, np.ndarray] = {}
+    seg = _segment(crop, seed2, excl2, downscale_to, _shift(fg_points), _shift(bg_points), box=box,
+                   keep=keep)
     # Nothing found is still an answer the user can act on: what to do next, said by the
     # caller in place of a bare "no part found" — the advice that works is the Area box.
     failed = {"outer": None, "holes": [],
@@ -149,16 +152,32 @@ def auto_outline_full(
     outer = _outer_polygon(mask, scale, sh, sw, simplify, max_points, grad, edge_snap)
     if outer is None:
         return failed
-    holes = _holes(mask, scale, sh, sw, simplify, max_points, min_hole_frac) if want_holes else []
+    ignored: Dict[str, int] = {}
+    holes = _holes(mask, scale, sh, sw, simplify, max_points, min_hole_frac,
+                   min_d_px=min_hole_d_px, ignored=ignored) if want_holes else []
+    missed: List[List[float]] = []
+    if want_holes and len(holes) < MAX_HOLES:
+        try:
+            more, missed = _small_holes(crop, mask, scale, keep, simplify, max_points,
+                                        min_hole_d_px, holes)
+            holes = holes + more[:max(0, MAX_HOLES - len(holes))]
+        except Exception as e:          # an extra, never a reason to lose the trace
+            print(f"[trace] small-hole pass skipped: {e}")
+            missed = []
     if ox or oy:
         outer = [[x + ox, y + oy] for (x, y) in outer]
         holes = [_offset_hole(h, ox, oy) for h in holes]
+        missed = [[x + ox, y + oy] for (x, y) in missed]
     H, W = img_bgr.shape[:2]
     cov, border = trace_extent(outer, W, H)
     # Without an Area box, an outline out to all four edges of the photo is the photo, not a
     # part in it: a centre tap on a customer's top photo came back as 2..1199 x -3..1601 on
     # its 1200 x 1600 frame — about 40% of the perimeter on the edge, under the border bar.
     res = {"outer": outer, "holes": holes, "coverage": cov, "border": border,
+           "holes_ignored": int(ignored.get("n", 0)),
+           # Round blobs inside the outline that look like holes but could not be traced
+           # (centres, image px): the page says "N small holes not traced: add them with ◯".
+           "holes_missed": missed,
            "runaway": is_runaway_trace(cov, border) or (roi is None and spans_frame(outer, W, H))}
     jogs = _jog_warnings(img_bgr, outer)
     if jogs:
@@ -793,7 +812,7 @@ def _seed_in(fg, seed, scale, sw, sh) -> bool:
 
 
 def _segment(img_bgr, seed, exclude_boxes, downscale_to, fg_points=None, bg_points=None,
-             box=None):
+             box=None, keep=None):
     """Segment the tapped part. Returns (mask, scale, sh, sw, grad) at the downscaled
     resolution, or None. `mask` is the filled part (255) with interior holes preserved as 0, so
     callers can read both its outer boundary and its holes; `grad` is the image gradient
@@ -822,6 +841,7 @@ def _segment(img_bgr, seed, exclude_boxes, downscale_to, fg_points=None, bg_poin
     # shadow — a mid-tone between the bright surface and the darker/more-saturated part — lands
     # on the part side and the outline bulges into it.
     _, fg = cv2.threshold(dist_u8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    otsu_fg = fg
 
     # When the user has pointed at the background, trust that over the colour-distance split:
     # it is the only thing that can separate a part from something the same colour as it.
@@ -870,6 +890,11 @@ def _segment(img_bgr, seed, exclude_boxes, downscale_to, fg_points=None, bg_poin
     mask = _component(fg, exclude_boxes, scale, sw, sh, seed)
     if mask is None:
         return None
+    # The foreground before _component's closing: small holes are still open in it (see
+    # _small_holes). `keep` is the caller's dict, so the 5-tuple stays as it was.
+    if isinstance(keep, dict):
+        keep["fg"] = fg
+        keep["otsu"] = otsu_fg
 
     grad = _gradient_mag(small)          # edge-strength field, reused below and for edge-snap
 
@@ -1067,7 +1092,12 @@ def _outer_polygon(mask, scale, sh, sw, simplify, max_points, grad=None, snap=Tr
     return [[float(x) / scale, float(y) / scale] for (x, y) in poly]
 
 
-def _holes(mask, scale, sh, sw, simplify, max_points, min_hole_frac=0.004, max_holes=6):
+MAX_HOLES = 40                  # a step pad has 5-12 mounting holes; a vent grille more
+MIN_HOLE_SPECK_PX = 12.0        # mask px: below this a "hole" is glare or texture whatever the scale
+
+
+def _holes(mask, scale, sh, sw, simplify, max_points, min_hole_frac=0.004, max_holes=MAX_HOLES,
+           min_d_px=None, ignored=None):
     """Interior holes of the part, largest first, as TYPED shapes in IMAGE pixel coords:
 
         {"shape": "circle",  "cx": .., "cy": .., "r": ..}      -- a round bore
@@ -1076,8 +1106,14 @@ def _holes(mask, scale, sh, sw, simplify, max_points, min_hole_frac=0.004, max_h
     A near-circular hole is returned as a true circle, so the bore is perfectly round in the
     DXF instead of a faceted loop; anything else keeps its corner-preserving polygon. Holes
     are the enclosed background INSIDE the part (a box-end ring, bolt holes); an open jaw
-    opens to the exterior and is not one. Specks below min_hole_frac of the part area — glare,
-    texture — are ignored so a hole means a real feature."""
+    opens to the exterior and is not one.
+
+    With the photo's scale (min_d_px: the smallest hole worth keeping, in IMAGE px, from a
+    2.5 mm floor) the floor is absolute; without it, specks below min_hole_frac of the part
+    area are ignored. The share-of-area rule alone dropped every hole under ~36 mm across on an
+    800 x 320 mm pad and every 6.5 mm hole on a rubbing, and only 6 were kept: the trace found
+    0 holes and 5 had to be drawn by hand. `ignored` (a dict) gets "n": the holes that were
+    big enough to see but left out, so the page can say so."""
     # RETR_CCOMP gives a 2-level hierarchy: outer boundaries (no parent) and, one level down,
     # their holes (parent index >= 0). hierarchy entry = [next, prev, first_child, parent].
     cnts, hier = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
@@ -1085,19 +1121,178 @@ def _holes(mask, scale, sh, sw, simplify, max_points, min_hole_frac=0.004, max_h
         return []
     hier = hier[0]
     part_area = float((mask > 0).sum()) or 1.0
-    min_area = max(30.0, min_hole_frac * part_area)
-    holes = []
+    if min_d_px is not None and math.isfinite(min_d_px) and min_d_px > 0:
+        d = float(min_d_px) * float(scale)
+        min_area = max(MIN_HOLE_SPECK_PX, math.pi / 4.0 * d * d)
+    else:
+        min_area = max(30.0, min_hole_frac * part_area)
+    holes, n_small = [], 0
     for i, cnt in enumerate(cnts):
         if hier[i][3] < 0:                      # no parent -> outer boundary, not a hole
             continue
         area = cv2.contourArea(cnt)
         if area < min_area:
+            if area >= max(MIN_HOLE_SPECK_PX, 30.0):
+                n_small += 1
             continue
         shape = _classify_hole(cnt, scale, simplify, max_points)
         if shape is not None:
             holes.append((area, shape))
     holes.sort(key=lambda h: h[0], reverse=True)
+    if isinstance(ignored, dict):
+        ignored["n"] = n_small + max(0, len(holes) - max_holes)
     return [h[1] for h in holes[:max_holes]]
+
+
+# Small holes the closing fills. _component closes the mask with a 7 x 7 ellipse twice, which
+# fills any hole under about 14 working px — about 17 mm on an 800 mm cover in a 1600 px
+# photo — before _holes runs. On the customer's 800 x 320 cover all five 6.6-8.4 mm mounting
+# holes vanished that way, and the trace said nothing ("4 straight sides", 0 holes, none
+# ignored). This pass looks for them at the posted resolution, inside the part, before any
+# closing: compact blobs that differ from the part's own colour and from the ring round them.
+# One the segmentation also called "not the part" is a hole and is traced; one it filled is
+# only counted, so the page can say how many to add by hand.
+SMALL_HOLE_MIN_CIRC = 0.6       # 4*pi*A/P^2: a disc 1.0, a 3:1 slot ~0.6; texture is ragged
+SMALL_HOLE_MIN_SOLIDITY = 0.85  # holes and slots are convex
+SMALL_HOLE_MAX_FRAC = 0.02      # of the part's area: bigger ones survive the closing anyway
+SMALL_HOLE_RING_CONTRAST = 12.0  # Lab units between a blob and the part just round it
+SMALL_HOLE_MAX_BLOBS = 400      # bounds the work on a speckled photo
+
+
+def _hole_centre(h):
+    if h.get("shape") == "circle":
+        return float(h["cx"]), float(h["cy"]), float(h["r"])
+    pts = np.asarray(h.get("points") or [], dtype=np.float64)
+    if len(pts) < 3:
+        return None
+    c = pts.mean(axis=0)
+    r = float(np.max(np.hypot(pts[:, 0] - c[0], pts[:, 1] - c[1])))
+    return float(c[0]), float(c[1]), r
+
+
+def _small_circle(cnt, area):
+    """A small round hole as a circle, or None. _classify_hole's 6% band is under half a
+    pixel on a 6.6 mm hole 11 px across, so pixel steps alone failed it and it came back an
+    8-sided polygon. A pixel contour runs through the boundary pixels' centres, half a pixel
+    inside the edge (the 8.4 mm holes read 7.7 without the half pixel back)."""
+    pts = cnt.reshape(-1, 2).astype(np.float64)
+    if len(pts) < 8:
+        return None
+    fit = _fit_circle_ls(pts)
+    if fit is None:
+        return None
+    cx, cy, r = fit
+    if not (r > 2.0):
+        return None
+    res = np.hypot(pts[:, 0] - cx, pts[:, 1] - cy) - r
+    per = float(cv2.arcLength(cnt, True))
+    circ = 4.0 * math.pi * area / (per * per) if per > 0 else 0.0
+    if float(np.sqrt(np.mean(res * res))) <= max(0.6, 0.06 * r) and circ >= 0.75:
+        return {"shape": "circle", "cx": float(cx), "cy": float(cy), "r": float(r) + 0.5}
+    return None
+
+
+def _small_holes(crop, mask, scale, keep, simplify, max_points, min_d_px, have):
+    """(holes, missed): holes found inside the part at the crop's own resolution that the
+    working-resolution mask lost, typed like _holes' (crop px), and the centres of hole-like
+    blobs the segmentation filled, which are only reported. See SMALL_HOLE_*."""
+    H, W = crop.shape[:2]
+    sh, sw = mask.shape[:2]
+    cnts, _h = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if not cnts:
+        return [], []
+    filled = np.zeros_like(mask)
+    cv2.drawContours(filled, cnts, -1, 255, -1)
+    full = cv2.resize(filled, (W, H), interpolation=cv2.INTER_NEAREST) if (sh, sw) != (H, W) else filled
+    # Keep off the outline's soft edge: its fringe is neither part nor background.
+    e = max(3, int(round(2.0 / max(scale, 1e-6))))
+    interior = cv2.erode(full, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * e + 1, 2 * e + 1)))
+    inner = interior > 0
+    n_in = int(inner.sum())
+    if n_in < 400:
+        return [], []
+    lab = cv2.cvtColor(crop, cv2.COLOR_BGR2LAB).astype(np.float32)
+    med = np.median(lab[inner], axis=0)
+    d = np.linalg.norm(lab - med, axis=2)
+    dv = d[inner]
+    m = float(np.median(dv))
+    mad = float(np.median(np.abs(dv - m))) * 1.4826
+    T = max(20.0, m + 6.0 * mad)
+    blob = ((d > T) & inner).astype(np.uint8) * 255
+    blob = cv2.morphologyEx(blob, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+    if min_d_px is not None and math.isfinite(min_d_px) and min_d_px > 0:
+        dmin = float(min_d_px)
+    else:
+        dmin = max(6.0, 0.004 * max(H, W))
+    a_min = math.pi / 4.0 * dmin * dmin
+    a_max = SMALL_HOLE_MAX_FRAC * n_in
+    n, labels, stats, cents = cv2.connectedComponentsWithStats(blob, 8)
+    order = sorted(range(1, n), key=lambda i: -stats[i, cv2.CC_STAT_AREA])[:SMALL_HOLE_MAX_BLOBS]
+    known = [c for c in (_hole_centre(h) for h in (have or [])) if c]
+    # The segmentation's own verdict, at working resolution: background there = a hole.
+    bgs = [k for k in ((keep or {}).get("fg"), (keep or {}).get("otsu")) if isinstance(k, np.ndarray)]
+    ring_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    out, missed = [], []
+    for i in order:
+        area = float(stats[i, cv2.CC_STAT_AREA])
+        if area < a_min or area > a_max:
+            continue
+        x, y, w, h = (int(v) for v in stats[i, :4])
+        cx, cy = float(cents[i][0]), float(cents[i][1])
+        if any(math.hypot(cx - kx, cy - ky) <= kr + 2 for (kx, ky, kr) in known):
+            continue
+        x0, y0 = max(0, x - 6), max(0, y - 6)
+        x1, y1 = min(W, x + w + 6), min(H, y + h + 6)
+        sub = (labels[y0:y1, x0:x1] == i).astype(np.uint8)
+        cs, _hh = cv2.findContours(sub, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+        if not cs:
+            continue
+        c = max(cs, key=cv2.contourArea)
+        ca, per = float(cv2.contourArea(c)), float(cv2.arcLength(c, True))
+        hull = float(cv2.contourArea(cv2.convexHull(c)))
+        if ca <= 0 or per <= 0 or hull <= 0:
+            continue
+        if 4.0 * math.pi * ca / (per * per) < SMALL_HOLE_MIN_CIRC or ca / hull < SMALL_HOLE_MIN_SOLIDITY:
+            continue
+        ring = (cv2.dilate(sub, ring_k) > 0) & (sub == 0) & inner[y0:y1, x0:x1]
+        if ring.sum() < 8:
+            continue
+        dsub = d[y0:y1, x0:x1]
+        if float(dsub[sub > 0].mean()) - float(dsub[ring].mean()) < SMALL_HOLE_RING_CONTRAST:
+            continue
+        # The blob was cut at a high threshold (6 MADs), which sits inside a soft rim: the
+        # 8.4 mm holes came out 7.7. Re-cut it at half its contrast over the ring round it,
+        # where the edge really is, for the size.
+        core = float(np.percentile(dsub[sub > 0], 90))
+        half = 0.5 * (core + float(np.median(dsub[ring])))
+        lab2 = (dsub > half).astype(np.uint8)
+        n2, lab2, _st2, _c2 = cv2.connectedComponentsWithStats(lab2, 8)
+        ly, lx = int(round(cy)) - y0, int(round(cx)) - x0
+        if 0 <= ly < lab2.shape[0] and 0 <= lx < lab2.shape[1] and lab2[ly, lx] > 0:
+            sub2 = (lab2 == lab2[ly, lx]).astype(np.uint8)
+            # Not when the re-cut leaks out of its window (the hole merged with the edge).
+            if not (sub2[0, :].any() or sub2[-1, :].any() or sub2[:, 0].any() or sub2[:, -1].any()):
+                cs2, _hh = cv2.findContours(sub2, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+                if cs2:
+                    c2 = max(cs2, key=cv2.contourArea)
+                    if 0.8 * ca <= cv2.contourArea(c2) <= 2.0 * ca:
+                        c, ca, sub = c2, float(cv2.contourArea(c2)), sub2
+        agree = 0.0
+        if bgs:
+            ys, xs = np.nonzero(sub)
+            wx = np.clip(((xs + x0) * scale).astype(int), 0, sw - 1)
+            wy = np.clip(((ys + y0) * scale).astype(int), 0, sh - 1)
+            agree = max(float((b[wy, wx] == 0).mean()) for b in bgs)
+        known.append((cx, cy, math.sqrt(ca / math.pi)))
+        if agree >= 0.5:
+            cc = c + np.array([[[x0, y0]]])
+            shape = _small_circle(cc, ca) or _classify_hole(cc, 1.0, simplify, max_points)
+            if shape is not None:
+                out.append((ca, shape))
+                continue
+        missed.append([cx, cy])
+    out.sort(key=lambda t: t[0], reverse=True)
+    return [t[1] for t in out], missed
 
 
 def _fit_circle_ls(pts):

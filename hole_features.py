@@ -8,8 +8,13 @@ take a given screw, insert, nut or push-pin clip, often from one face only, and 
 line up with mounting points on a part the shop never sees (the truck's steel step). So a
 hole can carry a spec (holes_table.py gives the sizes):
 
-    { type: plain|clearance|countersink|counterbore|insert|nut|pilot|trim,
-      size, d_mm, depth_mm, from: near|far, slot: {dir: u|v, travel_mm}, boss }
+    { type: plain|clearance|countersink|counterbore|insert|nut|pilot|trim|pin,
+      size, d_mm, depth_mm, from: near|far, slot: {dir: u|v, travel_mm}, boss,
+      fit: slip|snug|press (pin only) }
+
+A pin hole takes a pin, shaft or peg of d_mm: it is cut d_mm + the printer profile's slip /
+snug / press fit, the extra diameter over the peg measured on the fit coupon. Those offsets were
+measured on this printer already, so the hole compensation is not added on top.
 
 and a view can carry pins: typed centre-to-centre distances that move the traced centres by
 least squares, so the pattern matches the calipers, not the photo.
@@ -34,7 +39,7 @@ except ImportError:  # pragma: no cover - part_builder reports it
 
 import holes_table as HT
 
-HOLE_TYPES = ("plain", "clearance", "countersink", "counterbore", "insert", "nut", "pilot", "trim")
+HOLE_TYPES = ("plain", "clearance", "countersink", "counterbore", "insert", "nut", "pilot", "trim", "pin")
 BOSS_TYPES = ("clearance", "countersink", "counterbore", "insert", "pilot", "nut")
 PIN_SOURCES = ("calipers", "tape", "typed")
 MAX_PINS = 64
@@ -51,6 +56,8 @@ TRAVEL_MAX_MM = 200.0
 PIN_RANGE = (0.1, 10000.0)
 HOLE_COMP_RANGE = (-1.0, 2.0)
 SHRINK_RANGE = (-2.0, 5.0)
+FIT_RANGE = (0.0, 1.5)       # slip / snug / press, as fit_profile.RANGES
+BED_CHAMFER_RANGE = (0.0, 1.5)
 MARGIN = 1.0                 # cutters overshoot the faces so no face is shared with the part
 
 
@@ -118,11 +125,21 @@ def normalize_specs(raw, n: int, what: str) -> List[Optional[Dict[str, Any]]]:
         if t == "plain":
             size = None
         elif size is not None and HT.lookup(t, size) is None:
-            if t == "trim":
-                d_try = _fnum(size, f"{h}'s clip size", *D_RANGE)
+            if t in ("trim", "pin"):
+                # A clip or pin size not in the table is its diameter typed as the size ("6.2").
+                what_size = "clip size" if t == "trim" else "pin size"
+                d_try = _fnum(size.replace("mm", "").strip(), f"{h}'s {what_size}", *D_RANGE)
                 d_mm = d_mm if d_mm is not None else d_try
             else:
                 raise SpecError(f"{h}: {size} is not one of the {t} sizes.")
+        fit = s.get("fit")
+        if t == "pin":
+            if fit in (None, ""):
+                fit = HT.PIN_FIT_DEFAULT
+            if fit not in HT.PIN_FITS:
+                raise SpecError(f"{h}'s fit must be slip, snug or press.")
+        else:
+            fit = None                    # only a pin hole has a fit; anything else is ignored
         depth = _fnum(s.get("depth_mm"), f"{h}'s depth", *DEPTH_RANGE)
         frm = s.get("from")
         if frm in (None, ""):
@@ -141,7 +158,7 @@ def normalize_specs(raw, n: int, what: str) -> List[Optional[Dict[str, Any]]]:
         if boss is not None and not isinstance(boss, bool):
             raise SpecError(f"{h}'s boss must be yes, no or automatic.")
         out.append({"type": t, "size": size, "d_mm": d_mm, "depth_mm": depth, "from": frm,
-                    "slot": slot, "boss": boss})
+                    "slot": slot, "boss": boss, "fit": fit})
     return out
 
 
@@ -171,15 +188,31 @@ def normalize_pins(raw, n: int, what: str) -> List[Dict[str, Any]]:
     return out
 
 
-def normalize_fit_profile(raw) -> Optional[Dict[str, float]]:
-    """{hole_comp_mm, shrink_xy_pct, shrink_z_pct} (missing fields are 0), or None."""
+def default_fits() -> Dict[str, float]:
+    """The built-in Default profile's slip / snug / press (fit_profile.DEFAULT_PROFILE): what a
+    pin hole gets when the request carries no profile, or one without them."""
+    import fit_profile
+    return {k: float(fit_profile.DEFAULT_PROFILE[k]) for k in ("slip_mm", "snug_mm", "press_mm")}
+
+
+def normalize_fit_profile(raw) -> Optional[Dict[str, Any]]:
+    """{hole_comp_mm, shrink_xy_pct, shrink_z_pct, slip_mm, snug_mm, press_mm, bed_chamfer_mm},
+    or None. Missing hole compensation and shrink are 0; missing slip / snug / press are the
+    built-in Default's (a snug fit of 0 would be a press fit); a missing bed chamfer is None (no
+    chamfer: the dialog sends the active profile's, which always has one)."""
     if raw is None or raw == "":
         return None
     if not isinstance(raw, dict):
         raise SpecError("The fit profile must be an object.")
-    return {"hole_comp_mm": _fnum(raw.get("hole_comp_mm"), "The hole compensation", *HOLE_COMP_RANGE) or 0.0,
-            "shrink_xy_pct": _fnum(raw.get("shrink_xy_pct"), "The XY shrink", *SHRINK_RANGE) or 0.0,
-            "shrink_z_pct": _fnum(raw.get("shrink_z_pct"), "The Z shrink", *SHRINK_RANGE) or 0.0}
+    dflt = default_fits()
+    out = {"hole_comp_mm": _fnum(raw.get("hole_comp_mm"), "The hole compensation", *HOLE_COMP_RANGE) or 0.0,
+           "shrink_xy_pct": _fnum(raw.get("shrink_xy_pct"), "The XY shrink", *SHRINK_RANGE) or 0.0,
+           "shrink_z_pct": _fnum(raw.get("shrink_z_pct"), "The Z shrink", *SHRINK_RANGE) or 0.0}
+    for k, what in (("slip_mm", "The slip fit"), ("snug_mm", "The snug fit"), ("press_mm", "The press fit")):
+        v = _fnum(raw.get(k), what, *FIT_RANGE)
+        out[k] = dflt[k] if v is None else v
+    out["bed_chamfer_mm"] = _fnum(raw.get("bed_chamfer_mm"), "The bed chamfer", *BED_CHAMFER_RANGE)
+    return out
 
 
 # ---------------------------------------------------------------------------------------
@@ -191,33 +224,38 @@ def _mm(x: float) -> str:
 
 _KIND_WORDS = {"plain": "hole", "clearance": "clearance", "countersink": "countersunk",
                "counterbore": "counterbored", "insert": "insert", "nut": "nut trap",
-               "pilot": "pilot", "trim": "trim clip"}
+               "pilot": "pilot", "trim": "trim clip", "pin": "pin"}
 
 
-def resolve(spec: Dict[str, Any], d_measured: float, comp: float = 0.0) -> Dict[str, Any]:
+def resolve(spec: Dict[str, Any], d_measured: float, comp: float = 0.0,
+            fits: Optional[Dict[str, float]] = None) -> Dict[str, Any]:
     """Turn a checked spec and the traced hole's diameter into the sizes to cut. A missing size
     for a table type is the size nearest the trace (`suggested`). comp (the fit profile's hole
-    compensation) is added to every cut diameter: hole, head and nut."""
+    compensation) is added to every cut diameter: hole, head and nut — except a pin hole's,
+    which is the pin plus fits[slip_mm|snug_mm|press_mm] (the profile's, else the Default's):
+    the coupon measured those offsets on this printer, compensation and all."""
     t = spec["type"]
     size = spec.get("size")
     d_mm = spec.get("d_mm")
     f: Dict[str, Any] = {"type": t, "size": size, "d_measured": float(d_measured),
                          "from": spec.get("from") or "near", "slot": spec.get("slot"),
                          "boss": spec.get("boss"), "depth_mm": spec.get("depth_mm"),
-                         "suggested": False}
+                         "suggested": False, "fit": None}
     row = None
     if t == "plain":
         dn = d_mm if d_mm is not None else float(d_measured)
-    elif t == "trim":
-        row = HT.lookup("trim", size) if size else None
+    elif t in ("trim", "pin"):
+        row = HT.lookup(t, size) if size else None
         if d_mm is not None:
             dn = d_mm
         elif row is not None:
             dn = row["d"]
         else:
-            sug = HT.suggest(d_measured, "trim")
+            # The trace is the hole, not the pin; the nearest stock pin is a guess, so it is
+            # marked suggested for the dialog to show.
+            sug = HT.suggest(d_measured, t)
             if sug is None:
-                raise SpecError("No trim clip size fits that hole.")
+                raise SpecError("No trim clip size fits that hole." if t == "trim" else "No pin size fits that hole.")
             row, size, dn, f["suggested"] = sug["row"], sug["size"], sug["d"], True
     else:
         row = HT.lookup(t, size) if size else None
@@ -232,7 +270,13 @@ def resolve(spec: Dict[str, Any], d_measured: float, comp: float = 0.0) -> Dict[
         dn = row["d"]
     f["size"] = size
     f["d_nominal"] = float(dn)
-    f["d_cut"] = float(dn) + comp
+    if t == "pin":
+        f["fit"] = spec.get("fit") or HT.PIN_FIT_DEFAULT
+        fv = dict(default_fits(), **{k: v for k, v in (fits or {}).items() if v is not None})
+        f["fit_mm"] = float(fv[HT.PIN_FIT_FIELD[f["fit"]]])
+        f["d_cut"] = float(dn) + f["fit_mm"]
+    else:
+        f["d_cut"] = float(dn) + comp
     if t == "countersink":
         f["head_d_cut"] = row["head_d"] + comp
         f["angle"] = row["angle"]
@@ -252,6 +296,8 @@ def resolve(spec: Dict[str, Any], d_measured: float, comp: float = 0.0) -> Dict[
     words = _KIND_WORDS[t]
     if t == "plain":
         label = f"{_mm(dn)} mm hole"
+    elif t == "pin":
+        label = f"{_mm(dn)} mm pin, {f['fit']} fit"
     elif t == "trim":
         label = f"{_mm(dn)} mm trim clip"
     else:
@@ -276,6 +322,27 @@ def segments(r: float) -> int:
 def _equal_area(r: float, n: int) -> float:
     """The circumradius of an n-gon with the area of a circle of radius r."""
     return r * math.sqrt(2.0 * math.pi / (n * math.sin(2.0 * math.pi / n)))
+
+
+def hole_outline(f: Dict[str, Any]) -> np.ndarray:
+    """A resolved hole's cut shape in its view's (u, v) plane, as a ring: an equal-area circle
+    of d_cut at (cu, cv), stretched into a slot when it has one. Used where a typed plain or
+    pin hole is treated as a traced one (the automatic posts of a Top-only cover)."""
+    r = f["d_cut"] / 2.0
+    n = segments(r)
+    R = _equal_area(r, n)
+    a = np.linspace(0.0, 2.0 * math.pi, n, endpoint=False)
+    ring = np.stack([R * np.cos(a), R * np.sin(a)], axis=1)
+    slot = f.get("slot")
+    if slot and slot.get("travel_mm") and mf is not None:
+        t = float(slot["travel_mm"]) / 2.0
+        d = np.array([t, 0.0]) if slot["dir"] == "u" else np.array([0.0, t])
+        hull = mf.CrossSection.batch_hull([mf.CrossSection([(ring - d).tolist()]),
+                                           mf.CrossSection([(ring + d).tolist()])])
+        polys = hull.to_polygons()
+        if polys:
+            ring = np.asarray(polys[0], float)
+    return ring + [float(f["cu"]), float(f["cv"])]
 
 
 def ring_measure(ring) -> Tuple[np.ndarray, float]:

@@ -11,7 +11,9 @@ Boots the app, loads a photo with a ruler-line scale and an outline, and answers
 Then "Measuring a raised face?" on a ruler line: a face 45 mm below a ruler read at
 0.516 mm/px, with no lens data (f = 1186 px for a 1200 x 1600 photo), reads 7.4% small, so
 the scale grows by that and the message says it is an estimate. The offset survives a save
-and reload without compounding, a new line clears it, and Square up over it says it is off.
+and reload without compounding, a new line clears it, and Square up over it keeps it (an older
+server's reply, with no plane_distance_mm: the height is then moved by /api/plane, which works
+out the camera's distance from the pose), and a squared-up scale takes a face height too.
 
 Not part of the fast smoke test (needs Chromium + a running server). Run directly:
     .venv/bin/python tests/test_squareup_messages_e2e.py
@@ -255,34 +257,53 @@ def main():
             pg.evaluate(f"{O}.setManualScaleFromPixels(581.4, 300, [[600,409.3],[600,990.7]])")
             assert pg.evaluate(f"{O}.featureHeightMM()") == 0, "a new line kept the old offset"
             assert abs(pg.evaluate(f"{O}.opts.manualMmPerPx") - base) < 1e-12
-            # Square up over an offset squares from the line's own scale, says the offset is
-            # off, and Undo brings the offset back with its scale.
+            # Square up over an offset keeps it. This stub is an older server's reply (no
+            # plane_distance_mm): its H is the ruler's plane, and the page moves it to the face
+            # through the real /api/plane, which works out the camera's distance from the pose
+            # (f 1186 px x 0.5 mm/px = 593 mm). Undo brings the line's offset back with its scale.
             pg.evaluate(f"{O}.setFeatureHeight(-45)")
             reply["body"] = _result(other="ruler", ruler_found=True)
             pg.evaluate(f"(()=>{{const o={O};o.ann.selectedId={oid};}})()")
             assert pg.evaluate(f"{O}.squareUp()"), "square up over an offset did not apply"
             text = pg.evaluate("window.__calLastToast.innerText")
-            assert "-45 mm plane offset is off" in text, text
-            assert abs(pg.evaluate(f"{O}.opts.manualMmPerPx") - base) < 1e-12, "squared up from the offset scale"
-            assert pg.evaluate(f"{O}.featureHeightMM()") == 0
+            assert "Kept your face 45 mm below the ruler" in text and "+7.6%" in text, text
+            ref = pg.evaluate(f"{O}._manualRef")
+            assert ref["plane_mm"] == -45 and abs(ref["plane_distance_mm"] - 593.0) < 0.01, ref
+            assert abs(pg.evaluate(f"{O}.opts.manualMmPerPx") - base * 638.0 / 593.0) < 1e-9, "squared mm/px not moved to the face"
+            assert pg.evaluate(f"{O}.featureHeightMM()") == -45
             pg.locator(".cal-toast-action", has_text="Undo").click()
             pg.wait_for_function(f"!{O}.opts.manualHomography", timeout=5000)
             assert abs(pg.evaluate(f"{O}.opts.manualMmPerPx") - eff) < 1e-9 and pg.evaluate(f"{O}.featureHeightMM()") == -45, \
                 "Undo did not bring the offset back"
             pg.evaluate(f"{O}.setFeatureHeight(0)")
-            # A squared-up scale is still refused, as before.
+            # A squared-up scale now takes a face height (it used to be refused).
             reply["body"] = _result()
             pg.evaluate(f"(()=>{{const o={O};o.ann.selectedId={oid};}})()")
             assert pg.evaluate(f"{O}.squareUp()"), "square up did not apply"
-            assert pg.evaluate(f"{O}.setFeatureHeight(-45)") is False, "a squared-up scale accepted a plane offset"
             assert pg.evaluate(f"{O}.featureHeightMM()") == 0
+            assert pg.evaluate(f"{O}.setFeatureHeight(-45)") is True, "a squared-up scale refused a face height"
+            assert pg.evaluate(f"{O}.featureHeightMM()") == -45
+            text = pg.evaluate("window.__calLastToast.innerText")
+            assert "Scale moved to a face 45 mm below the ruler" in text and "squared up" in text, text
+            # A current server's reply at that face: kept, with its distance, and said so.
+            k = 638.0 / 593.0
+            reply["body"] = _result(H=[[0.5 * k, 0.0, 0.0], [0.0, 0.5 * k, 0.0], [0.0, 0.0, 1.0]], H_ruler=H_SQ,
+                                    plane_distance_mm=593.0, applied_height_mm=-45.0, height_change_pct=7.59,
+                                    height_reason=None)
+            pg.evaluate(f"(()=>{{const o={O};o.ann.selectedId={oid};}})()")
+            assert pg.evaluate(f"{O}.squareUp()"), "square up at a face did not apply"
+            text = pg.evaluate("window.__calLastToast.innerText")
+            assert "Kept your face 45 mm below the ruler" in text, text
+            assert pg.evaluate(f"{O}.featureHeightMM()") == -45
+            assert abs(pg.evaluate(f"{O}.opts.manualMmPerPx") - base * k) < 1e-9
+            pg.evaluate(f"{O}.setFeatureHeight(0)")
 
             assert not errors, f"page errors: {errors}"
             browser.close()
         print("E2E_RESULT: PASS (no-ruler message with reason, Redraw scale line + disabled Use the ruler; partial "
               "message; refusal offers Redraw; no-selection text; line scale 0.516 mm/px, 45 mm below -> +7.4% "
               "with the no-lens hedge, 0 restores, survives a reload, new line clears it, Square up says it "
-              "dropped it and Undo brings it back, squared still refused)")
+              "keeps it (old-server fallback) and Undo brings it back, a squared-up scale takes -45 too)")
         return 0
     except AssertionError as e:
         print(f"E2E_RESULT: FAIL ({e})")

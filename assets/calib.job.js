@@ -392,7 +392,9 @@
   }
   function reflectButton(){
     ensureButton();
-    var show = !!document.querySelector('.cal-view') || job.views.length>0;
+    // On the start page the part's card (#cal-landing-job) has the job's buttons; the floating
+    // 📋 sat over the upload box on a phone.
+    var show = !!document.querySelector('.cal-view') || (job.views.length>0 && !document.getElementById('cal-landing-job'));
     var host = show ? dockHost() : null;
     // Moving the button is itself a DOM mutation, and this runs from a subtree
     // MutationObserver: only move it when it is not already where it belongs.
@@ -412,12 +414,30 @@
     _btnSig=sig;
     btn.style.display = show ? 'inline-flex' : 'none';
     // A phone's top bar has room for the icon and the count, not the words.
-    btn.innerHTML = '📋<span class="cal-job-long">&nbsp;Submit to Datum</span>' +
-      (job.views.length ? '<span>&nbsp;<span class="cal-job-long">(</span>'+job.views.length+'<span class="cal-job-long">)</span></span>' : '');
-    btn.setAttribute('aria-label', 'Submit to Datum' + (job.views.length ? ' ('+job.views.length+' views)' : ''));
-    btn.title='Submit to Datum';
+    // The owner makes their own parts: "Submit to Datum" read as if they were a customer. It is
+    // their job (photos, views, the part); the Datum wording is for the embedded customer flow.
+    var jw = EMBED ? 'Submit to Datum' : 'Job';
+    btn.innerHTML = '📋<span class="cal-job-long">&nbsp;'+jw+'</span>' +
+      (job.views.length ? '<span>&nbsp;<span class="cal-job-long">(</span>'+job.views.length+'<span class="cal-job-long">'+(EMBED ? '' : ' photo'+(job.views.length===1?'':'s'))+')</span></span>' : '');
+    btn.setAttribute('aria-label', jw + (job.views.length ? ' ('+job.views.length+' photo'+(job.views.length===1?'':'s')+')' : ''));
+    btn.title = EMBED ? 'Submit to Datum' : 'This job: its photos and views; save it, or build the 3D part';
   }
 
+  // A view's scale in the user's words: "manual line · tilt-corrected" became "Scale from
+  // your ruler, squared up, face 45 mm below the ruler" — the face height is what made the
+  // Top's sizes right, and the job list never showed it.
+  function scaleWords(sc){
+    if(!sc || !sc.calibrated) return 'no scale';
+    var s=String(sc.source||'');
+    var out=/squared up/.test(s) ? 'scale from your ruler, squared up'
+          : /^(manual|ruler) line$/.test(s) ? 'scale from your ruler'
+          : /paper|rectangle/.test(s) ? 'scale from a rectangle'
+          : /printed square/.test(s) ? 'scale from the printed marker'
+          : (s || 'scaled');
+    var f=Number(sc.face_mm)||0;
+    if(f) out+=', face '+Math.abs(f)+' mm '+(f<0?'below':'above')+' the ruler';
+    return out;
+  }
   function chip(label, onClick, primary){
     var b=document.createElement('button'); b.type='button'; b.textContent=label;
     b.style.cssText='min-height:40px;padding:7px 13px;border-radius:8px;cursor:pointer;font-size:13px;'+(primary
@@ -453,8 +473,11 @@
 
     // header
     var head=document.createElement('div'); head.style.cssText='display:flex;justify-content:space-between;align-items:center;gap:10px;';
-    var h=document.createElement('div'); h.innerHTML='<div style="font-size:18px;font-weight:700;">Submit part to Datum Laboratories</div>'+
-      '<div style="font-size:12.5px;color:#9fb2bb;margin-top:2px;">A few scaled views let us model a replacement without a 3D scan.</div>';
+    var h=document.createElement('div'); h.innerHTML = EMBED
+      ? '<div style="font-size:18px;font-weight:700;">Submit part to Datum Laboratories</div>'+
+        '<div style="font-size:12.5px;color:#9fb2bb;margin-top:2px;">A few scaled views let us model a replacement without a 3D scan.</div>'
+      : '<div style="font-size:18px;font-weight:700;">Job ('+job.views.length+' photo'+(job.views.length===1?'':'s')+')</div>'+
+        '<div style="font-size:12.5px;color:#9fb2bb;margin-top:2px;">This part’s photos and views. Save the job to reopen it later, or build the 3D part.</div>';
     var x=document.createElement('button'); x.type='button'; x.textContent='✕'; x.setAttribute('aria-label','Close');
     x.style.cssText='min-height:40px;min-width:40px;background:#1b2228;color:#dfe;border:1px solid #2a3a44;border-radius:8px;cursor:pointer;';
     x.onclick=closePanel; head.appendChild(h); head.appendChild(x); card.appendChild(head);
@@ -533,11 +556,15 @@
         im.style.cssText='width:54px;height:54px;object-fit:cover;border-radius:6px;background:#0a0e11;flex:0 0 auto;';
         var meta=document.createElement('div'); meta.style.cssText='flex:1 1 auto;min-width:0;';
         var mm=(v.measurements||[]).length;
-        var sc=v.scale&&v.scale.calibrated ? (v.scale.source||'scaled')+(v.scale.perspective?' · tilt-corrected':'') : 'no scale';
+        var sc=scaleWords(v.scale);
         var roles=entryRoles(v).map(function(r){ return ROLE_LABEL[r]; });
-        meta.innerHTML='<div style="font-weight:600;">'+esc(v.label||'View '+(i+1))+'</div>'+
+        meta.innerHTML='<div style="font-weight:600;">'+esc(String(v.label||'View '+(i+1)).replace(/^View (\d+)$/, 'Photo $1'))+'</div>'+
           '<div style="font-size:12px;color:#9fb2bb;">'+mm+' measurement'+(mm===1?'':'s')+' · '+esc(sc)+
-          (roles.length ? ' · 🧩 '+esc(roles.join(', ')) : '')+'</div>';
+          (roles.length ? ' · 🧩 '+esc(roles.join(', ')) : '')+'</div>'+
+          // A photo added with several others is kept at 1600 px; a fine hole pattern on it
+          // loses detail, so the photo says so for as long as it is in the job.
+          (Array.isArray(v.reduced_from) ? '<div data-reduced="1" style="font-size:12px;color:#e6b970;">Kept smaller ('+
+            esc(Math.max(v.reduced_from[0]|0, v.reduced_from[1]|0))+' → 1600 px): for a fine hole pattern, add this photo again on its own.</div>' : '');
         var btns=document.createElement('div'); btns.style.cssText='display:flex;gap:6px;flex:0 0 auto;';
         if(v.restore && v.restore.raw){
           var open=chip('Open', function(){ openViewForEditing(i); }, false);
@@ -564,7 +591,8 @@
     var f2=field('Quantity', 'quantity', {type:'number', placeholder:'1'}); f2.style.flex='1 1 90px';
     two.appendChild(f1); two.appendChild(f2); card.appendChild(two);
     card.appendChild(field('What broke / what you need', 'whatBroke', {area:true, placeholder:'e.g. mounting tab snapped off; need an exact replacement'}));
-    card.appendChild(field(EMBED ? 'Your email (optional — the quote form will ask)' : 'Your email (so we can reply)', 'contact', {type:'email', placeholder:'you@example.com'}));
+    // The email is for a customer's quote; the owner building their own part has no use for it.
+    if(EMBED) card.appendChild(field('Your email (optional — the quote form will ask)', 'contact', {type:'email', placeholder:'you@example.com'}));
     card.appendChild(field('Anything else', 'notes', {area:true, placeholder:'tolerances, finish, deadline…'}));
 
     if(EMBED){
@@ -575,7 +603,11 @@
 
     // actions
     var actions=document.createElement('div'); actions.style.cssText='display:flex;flex-wrap:wrap;gap:9px;margin-top:16px;align-items:center;';
-    var send=chip(EMBED ? 'Add to quote →' : 'Send to Datum', submit, true); send.style.minHeight='46px'; send.style.padding='10px 20px'; send.style.fontSize='15px';
+    // Outside the embed the way forward is Build 3D part; sending to Datum is the embedded
+    // customer's step ("Add to quote").
+    var send = EMBED ? chip('Add to quote →', submit, true)
+      : chip('🧩 Build 3D part', function(){ closePanel(); if(window.CalibPart3D && window.CalibPart3D.open) window.CalibPart3D.open(); }, true);
+    send.style.minHeight='46px'; send.style.padding='10px 20px'; send.style.fontSize='15px';
     var save=chip('💾 Save job', saveJobToFile, false); save.style.minHeight='46px'; save.title='Save every side to a .camscan.json you can re-open here later';
     var load=chip('⤓ Load job', pickJobFile, false); load.style.minHeight='46px'; load.title='Open a saved .camscan.json and re-edit each side';
     var dl=chip('Download summary', downloadSummary, false); dl.style.minHeight='46px';
@@ -709,7 +741,13 @@
                  savedAt:new Date().toISOString(), brief:job.brief, views:exportViews(true),
                  part3d:exportPart() };
     var blob=new Blob([JSON.stringify(bundle)], {type:'application/json'});
-    var name='camscan-job-'+((job.brief.part||job.id||'part').replace(/[^a-z0-9]+/gi,'-').replace(/^-+|-+$/g,'')||'part')+'.camscan.json';
+    // "camscan-job-job-mxwnd66s" said nothing: the part's name, else the first view's role
+    // ("top"), and the date, so a folder of saved jobs sorts and reads ("step-pad-2026-12-21").
+    // A role alone ('top-2026-12-21') read as the Top photo, not the job: no part name gives
+    // 'part-<date>'.
+    var stem=String(job.brief.part||'part')
+      .replace(/[^a-z0-9]+/gi,'-').replace(/^-+|-+$/g,'').toLowerCase().slice(0,60)||'part';
+    var name=stem+'-'+new Date().toISOString().slice(0,10)+'.camscan.json';
     var a=document.createElement('a'); a.download=name; a.href=URL.createObjectURL(blob); a.click();
     setTimeout(function(){ URL.revokeObjectURL(a.href); }, 1500);
     setStatus('Saved '+job.views.length+' view'+(job.views.length===1?'':'s')+' to '+name+' — load it back any time.');
@@ -776,11 +814,11 @@
     // stale snapshot and drop the just-made edits.
     v=job.views[i];
     var st=v.restore;
-    // Modelling wants the full markup rail, not the stripped intake flow — and stays in it
-    // (calib.simple.js would otherwise bring the card back after the next trace).
+    // The mode the user chose stays. Opening a photo used to write simplemode=0 for good: on
+    // a desktop where 'Mark up ▸' was never pressed, the Side photo opened straight into the
+    // 12-tool rail with no guided card, and so did every later photo and job. Only an explicit
+    // 'Mark up ▸' leaves simple mode now; the card asks which view this photo is.
     window.__camscanReturnToSimple=null;
-    try{ localStorage.setItem('camscan.simplemode','0'); }catch(e){}
-    document.body.classList.remove('camscan-simple');
 
     var calibUrl='data:application/json;charset=utf-8,'+encodeURIComponent(JSON.stringify(st.calib||{markers:[]}));
     var wrap=document.createElement('div'); wrap.className='cal-wrap';
@@ -835,12 +873,14 @@
       // The photo's 3D-part identity must outlive re-capture: a cavity assigned after the user
       // switches away and back is still on the SAME photo as the outline assigned before.
       if(cur.photoKey) rec.photoKey=cur.photoKey;
+      if(cur.reduced_from) rec.reduced_from=cur.reduced_from;
       job.views[idx]=rec; save();
     }catch(e){ /* best-effort — a failed capture just keeps the previous snapshot */ }
   }
 
   // ---- side switcher: one-tap flipping between the loaded sides while modelling ----------
-  var _switcher=null, _switchSig=null;
+  var _switcher=null, _switchSig=null, _switchFolded=false;
+  try{ _switchFolded=localStorage.getItem('camscan.photosFolded')==='1'; }catch(e){}
   function reloadableViews(){
     var out=[]; job.views.forEach(function(v,i){ if(v.restore&&v.restore.raw) out.push({v:v,i:i}); });
     return out;
@@ -848,42 +888,52 @@
   function renderSideSwitcher(){
     var views=reloadableViews();
     var viewer=document.querySelector('.cal-view');
-    var simple=false; try{ simple=document.body.classList.contains('camscan-simple'); }catch(e){}
     var active=currentOpenIndex();
     // A photo on screen that is not in the job gets its own entry, so it is plain that it is
     // not stored yet — and that tapping another side will store it (openViewForEditing).
     var ov=overlay();
     var unsaved = !!viewer && active==null && !!(ov && ov.img);
-    // Only while modelling a multi-side job: a viewer is open, full tools (not simple mode),
-    // and there is more than one side (stored or on screen) to move between.
-    var show = !!viewer && !simple && (views.length + (unsaved?1:0))>=2;
+    // While a photo is open and there is more than one (stored or on screen) to move between
+    // — in simple mode too, now that opening a photo no longer leaves it.
+    var show = !!viewer && (views.length + (unsaved?1:0))>=2;
     if(!show){ if(_switcher){ _switcher.remove(); _switcher=null; _switchSig=null; } return; }
     // Each side's 3D role is shown on its button, so the redraw has to follow the roles too.
-    var sig=views.map(function(o){ return (o.v.label||'')+o.i+':'+entryRoles(o.v).join(','); }).join('|')+'|'+active+'|'+unsaved;
+    var narrow=(window.innerWidth||1000)<=600;
+    var sig=views.map(function(o){ return (o.v.label||'')+o.i+':'+entryRoles(o.v).join(','); }).join('|')+'|'+active+'|'+unsaved+'|'+_switchFolded+'|'+narrow;
     if(_switcher && sig===_switchSig) return;   // nothing shown changed → no rebuild (observer-safe)
     _switchSig=sig;
     if(!_switcher){
       _switcher=document.createElement('div'); _switcher.id='cal-side-switcher';
       // Centred with margins, not left:50% + translate: that version could only grow to half
       // the screen's width and wrapped to two rows on a phone, over the Simple view toggle.
-      _switcher.style.cssText='position:fixed;top:54px;left:0;right:0;margin:0 auto;width:max-content;z-index:37;'+
-        'display:flex;gap:7px;align-items:center;flex-wrap:wrap;justify-content:center;max-width:calc(100vw - 20px);'+
-        'background:#12171c;border:1px solid #26323b;border-radius:12px;box-shadow:0 8px 26px rgba(0,0,0,.5);padding:7px 11px;';
       document.body.appendChild(_switcher);
     }
+    // On a phone it is one row that scrolls sideways: two wrapped rows (~150 css px) covered
+    // the top of every photo and the Simple view chip. It folds to one small chip on demand.
+    _switcher.style.cssText='position:fixed;top:54px;left:0;right:0;margin:0 auto;width:max-content;z-index:37;'+
+      'display:flex;gap:7px;align-items:center;justify-content:'+(narrow ? 'flex-start' : 'center')+';max-width:calc(100vw - 20px);box-sizing:border-box;'+
+      (narrow ? 'flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;' : 'flex-wrap:wrap;')+
+      'background:#12171c;border:1px solid #26323b;border-radius:12px;box-shadow:0 8px 26px rgba(0,0,0,.5);padding:'+(narrow ? '5px 8px' : '7px 11px')+';';
     _switcher.textContent='';
-    var lab=document.createElement('span'); lab.textContent='Sides:'; lab.style.cssText='color:#9fb2bb;font-size:12px;';
-    _switcher.appendChild(lab);
+    var fold=document.createElement('button'); fold.type='button'; fold.id='cal-side-fold';
+    fold.textContent=_switchFolded ? '📷 Photos ('+views.length+') ▸' : 'Photos ◂';
+    fold.setAttribute('aria-expanded', String(!_switchFolded));
+    fold.title=_switchFolded ? 'Show the job’s photos' : 'Fold this bar away';
+    fold.style.cssText='flex:0 0 auto;min-height:34px;padding:4px 8px;border-radius:8px;cursor:pointer;background:transparent;color:#9fb2bb;border:none;font:12px Segoe UI,system-ui,sans-serif;';
+    fold.onclick=function(){ _switchFolded=!_switchFolded; try{ localStorage.setItem('camscan.photosFolded', _switchFolded?'1':'0'); }catch(e){} renderSideSwitcher(); };
+    _switcher.appendChild(fold);
+    if(_switchFolded) return;
     views.forEach(function(o){
       var on=(o.i===active);
-      var name=o.v.label||('View '+(o.i+1));
+      // "View 2" was the code's name for a photo with no role yet: it is the job's 2nd photo.
+      var name=String(o.v.label||('Photo '+(o.i+1))).replace(/^View (\d+)$/, 'Photo $1');
       // The role is what the user picked the photo for ("Top · 🧩"); when the label already
       // says it, only the 🧩 is added.
       var roles=entryRoles(o.v).map(function(r){ return ROLE_LABEL[r]; });
       var tag=roles.length ? (roles.join('/')===name ? ' · 🧩' : ' · '+roles.join('/')+' 🧩') : '';
       var b=document.createElement('button'); b.type='button'; b.textContent=name+tag;
       if(roles.length) b.setAttribute('data-roles', roles.join(',').toLowerCase());
-      b.style.cssText='min-height:34px;padding:5px 11px;border-radius:8px;cursor:pointer;font:600 13px Segoe UI,system-ui,sans-serif;'+
+      b.style.cssText='flex:0 0 auto;white-space:nowrap;min-height:34px;padding:5px 11px;border-radius:8px;cursor:pointer;font:600 13px Segoe UI,system-ui,sans-serif;'+
         (on?'background:#00d4ff;color:#04222b;border:none;':'background:#151a1f;color:#cfe6ee;border:1px solid #29414c;');
       b.onclick=function(){ if(o.i!==currentOpenIndex()) openViewForEditing(o.i); };
       _switcher.appendChild(b);
@@ -987,7 +1037,7 @@
       row('Submitted', new Date().toLocaleString())+'</table>';
     job.views.forEach(function(v,i){
       html+='<h2 style="font-size:16px;margin-top:22px;">'+esc(v.label||('View '+(i+1)))+'</h2>';
-      var sc=v.scale&&v.scale.calibrated ? esc((v.scale.source||'scaled'))+(v.scale.perspective?' (tilt-corrected)':'') : 'no scale set';
+      var sc=esc(scaleWords(v.scale));
       html+='<div style="color:#555;">Scale: '+sc+'</div>';
       // esc() the src too: a loaded .camscan.json is arbitrary user input, and a label-style
       // string with a double quote in views[].image would break out of the attribute and
@@ -1040,7 +1090,7 @@
     _landingSig=sig;
     if(el) el.remove();
     if(!n && !roles.length) return;
-    var LBL={top:'Top',side:'Side',end:'End',cavity:'Cavity'};
+    var LBL={top:'Top',side:'Side',end:'End',cavity:'Cavity',pattern:'Hole pattern'};
     // After a reload this card was all the start page showed of the part: Build and the photos
     // were only reachable through "Submit to Datum". Offer both here.
     var P=window.CalibPart3D, views=reloadableViews();
@@ -1052,7 +1102,7 @@
     var t=document.createElement('div'); t.style.cssText='flex:1 1 220px;';
     t.innerHTML='<b>Part in progress'+(job.brief.part?': '+esc(job.brief.part):'')+'</b><br>'+
       (n ? n+' photo'+(n===1?'':'s') : 'no photos saved')+
-      (roles.length ? ' · 3D views: '+roles.map(function(r){ return LBL[r]; }).join(', ') : '')+
+      (roles.length ? ' · 3D views: '+roles.map(function(r){ return LBL[r]; }).filter(Boolean).join(', ') : '')+
       // True in both modes now: a photo is kept once it is scaled, traced or used in the part
       // (captureCurrent). It used to promise this while full mode silently dropped the photo.
       '<br><span style="color:#8aa0aa;font-size:12px;">A photo you scale or trace is kept with this part.</span>';
@@ -1074,6 +1124,13 @@
       op.id='cal-landing-open';
       el.appendChild(op);
     }
+    // The print comes back days later: the fit result is asked for here, on the card the
+    // owner sees first, not only at the bottom of the Build dialog.
+    if(roles.length && window.CalibJobDone && typeof window.CalibJobDone.open==='function'){
+      var fit=chip('✅ Did it fit?', function(){ window.CalibJobDone.open('fit'); }, false); fit.id='cal-landing-fit';
+      el.appendChild(fit);
+    }
+    if(n){ var jb=chip('📋 Job ('+n+' photo'+(n===1?'':'s')+')', openPanel, false); jb.id='cal-landing-jobpanel'; el.appendChild(jb); }
     el.appendChild(sv); el.appendChild(b);
     if(up) host.insertBefore(el, up); else host.appendChild(el);
   }
@@ -1298,12 +1355,19 @@
   // Minimal API so the simple-mode layer can drive submission without duplicating logic.
   window.CalibJob = {
     id: function(){ return job && job.id ? String(job.id) : null; },   // the job log's job_id (calib.log.js)
+    saveToFile: function(){ return saveJobToFile(); },                 // ⬇ Export → Save job (calib.ui.enhanced.js)
+    partName: function(){ return String((job && job.brief && job.brief.part) || ''); },   // the fit check's header
     referenceDimensions: referenceDimensions,
     scaleWarnings: scaleWarnings,   // dimensions that two views disagree about, worst first
     part: part,                     // the 3D part being assembled from views (see calib.part3d.js)
     setPartView: setPartView, photoId: photoId,
     clearPartView: clearPartView,
     savePart: function(){ saveSoon(); },
+    // The roles the photo on screen fills in the part (the status bar's tilt chip asks).
+    currentRoles: function(){
+      var id=photoId(), p=part(); if(!id || !p || !p.views) return [];
+      return ['top','side','end','cavity','pattern'].filter(function(r){ return p.views[r] && p.views[r].source===id; });
+    },
     addView: addView,
     // The guided build (calib.guided.js): the photos that can be opened, and opening one.
     // With what the phone wrote into each photo (photo_info.py, kept in its calibration): when

@@ -47,7 +47,8 @@ try:
 except ImportError:  # pragma: no cover - reported to the caller as "unavailable"
     mf = None
 
-from solid_export import MIN_WALL_MM, _print_orientation, build_shell, manifold_tris, mesh_report, signed_area
+from solid_export import (MIN_WALL_MM, _print_orientation, bed_chamfer, bed_chamfer_plan, build_shell,
+                          manifold_tris, mesh_report, shell_hole_posts, signed_area)
 import hole_features as hf
 
 ROLES = ("top", "side", "end")
@@ -801,7 +802,7 @@ def _cut_view_holes(solid, vs, size, info, notes):
     The holes used to be left out — only the outer outline went into the part, and the rack
     came out a solid block. Placed with the view's own transform (View.place), so each hole
     keeps its exact place inside the outline through every rescale, stretch and turn."""
-    cut_by = {}
+    cut_by, pat_by = {}, {}
     for role, view in vs.items():
         # Placed already (and moved by any typed distances) when the hole plan ran; the holes
         # with a size are cut as features instead (_cut_features).
@@ -811,7 +812,11 @@ def _cut_view_holes(solid, vs, size, info, notes):
             continue
         n_ax = AXES[role][2]
         cut, n = None, 0
-        for h in holes:
+        # Where each hole came from: the hole pattern's untyped holes are cut here too, and the
+        # note called them "traced inside the Top outline" when they came from the rubbing.
+        ents = getattr(view, "holes_placed_entries", None) if placed is not None else None
+        n_pat = 0
+        for k, h in enumerate(holes):
             try:
                 cs = _cross_section(h if placed is not None else view.place(h))
             except Exception:
@@ -821,6 +826,8 @@ def _cut_view_holes(solid, vs, size, info, notes):
             pr = _prism(cs, role, -_MARGIN, size[n_ax] + _MARGIN)
             cut = pr if cut is None else cut + pr
             n += 1
+            if ents and k < len(ents) and (ents[k] or {}).get("src") == "pattern":
+                n_pat += 1
         if cut is None:
             continue
         after = solid - cut
@@ -829,12 +836,18 @@ def _cut_view_holes(solid, vs, size, info, notes):
                             f"one may be the outline itself, or traced on another part.")
         if after.volume() < solid.volume() - 1e-6:
             cut_by[role] = n
+            pat_by[role] = n_pat
         solid = after
     if cut_by:
         info["holes_cut"] = cut_by
-        notes.append("Cut {} straight through the part.".format(", ".join(
-            "{} hole{} traced inside the {} outline".format(n, "" if n == 1 else "s", r.capitalize())
-            for r, n in cut_by.items())))
+        words = []
+        for r, n in cut_by.items():
+            k = pat_by.get(r, 0)
+            if n - k:
+                words.append("{} hole{} traced inside the {} outline".format(n - k, "" if n - k == 1 else "s", r.capitalize()))
+            if k:
+                words.append("{} hole{} from the Hole pattern".format(k, "" if k == 1 else "s"))
+        notes.append("Cut {} straight through the part.".format(", ".join(words)))
         pieces = len(solid.decompose())
         if pieces > 1:
             info["warnings"].append(
@@ -944,6 +957,7 @@ def _feature_plan(vs: Dict[str, "View"], pattern, size, open_top: bool, fit, wan
     _cut_view_holes (view.holes_placed). Reports each hole in the PREVIEW frame of its view
     (an open-top tray's Side/End are built upside down and shown as they sit)."""
     comp = fit["hole_comp_mm"] if fit else 0.0
+    fits = {k: fit.get(k) for k in ("slip_mm", "snug_mm", "press_mm")} if fit else None
     Z = size[2]
 
     def shown(role, q):
@@ -973,6 +987,7 @@ def _feature_plan(vs: Dict[str, "View"], pattern, size, open_top: bool, fit, wan
                        "mirror": getattr(vs[t], "user_mirror", False)})
     feats, entries, pins_out = [], [], []
     untyped: Dict[str, List[np.ndarray]] = {r: [] for r in vs}
+    untyped_entries: Dict[str, List[Dict[str, Any]]] = {r: [] for r in vs}
     typed = bool(pattern)
     for g in groups:
         role = g["role"]
@@ -1020,26 +1035,29 @@ def _feature_plan(vs: Dict[str, "View"], pattern, size, open_top: bool, fit, wan
                                      "moved_mm": round(float(np.hypot(*moved[i])), 3)}
             if spec is None:
                 untyped[role].append(ring + moved[i])
+                untyped_entries[role].append(entry)
                 entry.update(d_nominal=None, d_cut=round(float(dmeas[i]), 3), type=None, size=None,
-                             label="traced hole", slot=None, depth_mm=None, **{"from": None}, boss=False)
+                             label="traced hole", slot=None, depth_mm=None, **{"from": None}, boss=False,
+                             fit=None)
                 if want_report:
                     entry["ring"] = np.round(shown(role, ring + moved[i]), 3).tolist()
             else:
                 typed = True
-                f = _spec_call(hf.resolve, spec, dmeas[i], comp)
+                f = _spec_call(hf.resolve, spec, dmeas[i], comp, fits)
                 f.update(role=role, src=g["src"], i=i, cu=float(c[0]), cv=float(c[1]),
                          near_max=near_max, name=g["name"], entry=entry)
                 feats.append(f)
                 entry.update(d_nominal=round(f["d_nominal"], 3), d_cut=round(f["d_cut"], 3), type=f["type"],
                              size=f["size"], label=f["label"], slot=f["slot"],
                              depth_mm=(round(float(f["depth_mm"]), 3) if f["depth_mm"] else None),
-                             **{"from": f["from"]}, boss=False)
+                             **{"from": f["from"]}, boss=False, fit=f["fit"])
                 if f["suggested"]:
                     entry["suggested"] = True
             entries.append(entry)
     for role, view in vs.items():
         if hasattr(view, "holes_all"):
             view.holes_placed = untyped[role]
+            view.holes_placed_entries = untyped_entries[role]
     if typed or want_report:
         info["features"] = entries
     if pins_out:
@@ -1052,6 +1070,62 @@ def _feature_plan(vs: Dict[str, "View"], pattern, size, open_top: bool, fit, wan
         if pat_outline is not None:
             info["feature_outlines"]["pattern"] = np.round(pat_outline, 3).tolist()
     return {"features": feats, "typed": typed}
+
+
+def _plain_posts(solid, outer, vs, plan, size, wall: float, info: Dict[str, Any], notes: List[str]):
+    """build_shell's automatic posts, on a Top-only cover the general builder makes.
+
+    A Top-only cover with no typed hole goes to solid_export.build_shell, which runs every hole
+    that is not comfortably over the cavity the full depth inside a post (the hole grown by one
+    wall, joined to the side wall). One typed hole, typed distance or hole pattern sends the
+    same cover here instead, and its plain holes used to come out as bare holes in the plate
+    with the wall's inside face cutting across them. So the plain holes — traced, or typed
+    plain or pin with the boss left automatic — are classified by the same rule
+    (solid_export.shell_hole_posts) and given the same post, clipped to the outer solid. A
+    hole marked boss: false gets none; boss: true keeps the typed post _cut_features builds."""
+    top = vs.get("top")
+    if top is None:
+        return solid
+    rings, owners = [], []
+    for ring, entry in zip(getattr(top, "holes_placed", None) or [],
+                           getattr(top, "holes_placed_entries", None) or []):
+        rings.append(np.asarray(ring, float))
+        owners.append(("traced", entry))
+    for f in plan["features"]:
+        if f["role"] == "top" and f["type"] in ("plain", "pin") and f["boss"] is None:
+            f["auto_post"] = False
+            rings.append(hf.hole_outline(f))
+            owners.append(("typed", f))
+    if not rings:
+        return solid
+    flags = shell_hole_posts(top.pts, rings, wall)
+    Z = float(size[2])
+    posts, n_traced = [], 0
+    for ring, (kind, who), want in zip(rings, owners, flags):
+        if not want:
+            continue
+        try:
+            cs = _cross_section(ring).offset(wall, mf.JoinType.Round)
+        except Exception:
+            continue
+        post = _prism(cs, "top", -_MARGIN, Z + _MARGIN) ^ outer
+        if post.is_empty() or (post - solid).volume() <= 0.01:
+            continue
+        posts.append(post)
+        if kind == "traced":
+            who["boss"] = True
+            n_traced += 1
+        else:
+            who["auto_post"] = True
+    if not posts:
+        return solid
+    solid = solid + (mf.Manifold.batch_boolean(posts, mf.OpType.Add) if len(posts) > 1 else posts[0])
+    info["auto_posts"] = len(posts)
+    if n_traced:
+        notes.append("Gave {} traced hole{} near the wall a solid post down to the open edge, as a plain "
+                     "cover does, so the wall wraps round {}.".format(
+                         n_traced, "" if n_traced == 1 else "s", "it" if n_traced == 1 else "them"))
+    return solid
 
 
 def _cut_features(solid, outer, plan, size, shell_wall, open_top: bool, info: Dict[str, Any],
@@ -1070,6 +1144,10 @@ def _cut_features(solid, outer, plan, size, shell_wall, open_top: bool, info: Di
     for f in feats:
         axes = AXES[f["role"]]
         span = float(size[axes[2]])
+        if f.get("auto_post") is not None:
+            # A plain or pin hole on a Top-only cover: _plain_posts gave it build_shell's post.
+            f["boss_used"] = f["boss_wanted"] = bool(f["auto_post"])
+            continue
         want = f["boss"] if f["boss"] is not None else (shell_wall is not None and f["type"] in hf.BOSS_TYPES)
         f["boss_used"] = False
         f["boss_wanted"] = bool(want)
@@ -1145,6 +1223,32 @@ def _cut_features(solid, outer, plan, size, shell_wall, open_top: bool, info: Di
         info["warnings"].append("The sized holes split the part into separate pieces. A hole may run "
                                 "into the outline or into another hole. Check them in the preview.")
     return after
+
+
+def _as_manifold(tris):
+    """Triangles by position (an STL's) as a manifold3d solid, welded."""
+    mesh = mf.Mesh(vert_properties=np.asarray(tris, np.float32).reshape(-1, 3),
+                   tri_verts=np.arange(len(tris) * 3, dtype=np.uint32).reshape(-1, 3))
+    merged = mesh.merge()
+    # manifold3d 4 returns the merged copy; 3.x merged in place and returned a bool.
+    return mf.Manifold(merged if isinstance(merged, mf.Mesh) else mesh)
+
+
+def _apply_bed_chamfer(man, chamfer: float, preview: bool, info: Dict[str, Any], notes: List[str]):
+    """The bed chamfer on the printed file (solid_export.bed_chamfer), sized and reported. A
+    preview reports the size the STL will get without cutting it: the preview draws the part
+    as designed, and a STEP or OBJ for CAD never gets one."""
+    c, warn = bed_chamfer_plan(man, chamfer)
+    info["bed_chamfer_mm"] = c
+    if warn:
+        info["warnings"].append(warn)
+    if c > 0:
+        notes.append("The STL's edges on the bed get a {:g} mm 45° chamfer, and so do the holes that open "
+                     "there, so the first layer's squash does not make the outline or the holes tight "
+                     "(STEP and OBJ stay sharp).".format(c))
+        if not preview:
+            man = bed_chamfer(man, c)
+    return man
 
 
 def _shrink(fit, for_print: bool):
@@ -1304,7 +1408,7 @@ def build_part(views: Dict[str, Dict[str, Any]], depth_mm: Optional[float] = Non
                ends: Optional[Dict[str, Any]] = None, for_print: bool = True,
                section: Optional[Dict[str, Any]] = None, open_side: str = "below",
                score_only: bool = False, fit_profile: Optional[Dict[str, Any]] = None,
-               features: bool = False) -> Dict[str, Any]:
+               features: bool = False, bed_chamfer_mm: Optional[float] = None) -> Dict[str, Any]:
     """Build the part. Raises PartError with a user-facing reason when it cannot.
 
     views   : {"top"|"side"|"end": {"points": [[u, v], ...] in mm, "rot": quarter turns,
@@ -1329,9 +1433,14 @@ def build_part(views: Dict[str, Dict[str, Any]], depth_mm: Optional[float] = Non
     centre-to-centre distances), "round_mm" / "fillet_mm" (round its outside / inside
     corners). views["pattern"] = {points, holes, hole_specs, pins, rot, flip_h, flip_v,
     target, dx_mm, dy_mm}: holes traced on the mating part, placed on the target view.
-    fit_profile: {hole_comp_mm, shrink_xy_pct, shrink_z_pct}: hole_comp_mm widens every typed
-              hole; the shrink scales the printed file only (for_print).
+    fit_profile: {hole_comp_mm, shrink_xy_pct, shrink_z_pct, slip_mm, snug_mm, press_mm,
+              bed_chamfer_mm}: hole_comp_mm widens every typed hole but a pin hole, which is
+              the pin + slip/snug/press; the shrink scales the printed file only (for_print).
     features: also report info["feature_outlines"] (and every hole's ring in info.features).
+    bed_chamfer_mm: 0-1.5, overrides the profile's bed chamfer (0 turns it off). The printed
+              file only (for_print, not a preview): the edges and holes on the bed get a 45°
+              chamfer of that size (solid_export.bed_chamfer); info.bed_chamfer_mm says what
+              was (or, in a preview, will be) cut.
     Returns {"tris" (absent in preview), "info", "preview"}.
     """
     if mf is None:
@@ -1340,7 +1449,7 @@ def build_part(views: Dict[str, Dict[str, Any]], depth_mm: Optional[float] = Non
     try:
         return _build_part(info, views, depth_mm, cavity, clearance_mm, wall_mm, mirror,
                            upside_down, preview, known_mm, axis_source, ends, for_print, section,
-                           open_side, score_only, fit_profile, features)
+                           open_side, score_only, fit_profile, features, bed_chamfer_mm)
     except PartError as e:
         # What was measured goes back with a refusal too, so the dialog can show it.
         if e.info is None:
@@ -1350,9 +1459,14 @@ def build_part(views: Dict[str, Dict[str, Any]], depth_mm: Optional[float] = Non
 
 def _build_part(info, views, depth_mm, cavity, clearance_mm, wall_mm, mirror, upside_down,
                 preview, known_mm, axis_source, ends, for_print, section=None, open_side="below",
-                score_only=False, fit_profile=None, features=False) -> Dict[str, Any]:
+                score_only=False, fit_profile=None, features=False, bed_chamfer_mm=None) -> Dict[str, Any]:
     notes: List[str] = []
     fitp = _spec_call(hf.normalize_fit_profile, fit_profile)
+    # The bed chamfer: the request's own number wins over the profile's; none at all is off.
+    if bed_chamfer_mm is not None and bed_chamfer_mm != "":
+        chamfer = _spec_call(hf._fnum, bed_chamfer_mm, "The bed chamfer", *hf.BED_CHAMFER_RANGE)
+    else:
+        chamfer = (fitp or {}).get("bed_chamfer_mm") or 0.0
     if open_side not in ("below", "top"):
         raise PartError("A hollow part is open underneath or on top.")
     # Open on top (a tray, a basket — a dish rack): the part is built as its mirror image in
@@ -1739,9 +1853,15 @@ def _build_part(info, views, depth_mm, cavity, clearance_mm, wall_mm, mirror, up
         is_shell = sinfo.get("kind") == "shell"
         # build_shell delivers a cover plate-down and its fallback solid as traced; that turn
         # is its own inverse, so this is the part as it sits on the vehicle. Open on top, the
-        # plate-down cover IS the part as it sits (a prism: base down, open side up).
+        # tray is the cover flipped in HEIGHT only (base down, open side up). The plate-down
+        # cover is the cover TURNED about X, which also reflects Y: used as-is, a traced
+        # trapezoid came out as its mirror image, while one typed hole (the general path)
+        # gave the right hand. Reflecting Y back undoes that half of the turn.
         o_top = open_top and is_shell
-        traced = _print_orientation(tris, Z) if (is_shell and not o_top) else tris
+        if is_shell:
+            traced = _reflect_y_tris(tris) if o_top else _print_orientation(tris, Z)
+        else:
+            traced = tris
         turned = bool(upside_down) if o_top else ((is_shell and bool(for_print)) != bool(upside_down))
         tris = _print_orientation(traced, Z) if turned else traced
         orient = _orientation(is_shell, turned, for_print, open_top=o_top)
@@ -1763,6 +1883,10 @@ def _build_part(info, views, depth_mm, cavity, clearance_mm, wall_mm, mirror, up
             info["mirror_u_mm"] = round(float(xs.min()) + float(xs.max()), 4)   # X -> this - X
             tris = _mirror_tris(tris)
         info["mirrored"] = bool(mirror)
+        if chamfer and for_print:
+            man = _apply_bed_chamfer(_as_manifold(tris), chamfer, preview, info, notes)
+            if not preview:
+                tris = manifold_tris(man)
         if shrink:
             tris = np.asarray(tris, float) * [shrink[0], shrink[0], shrink[1]]
             info["shrink"] = {"xy_pct": fitp["shrink_xy_pct"], "z_pct": fitp["shrink_z_pct"]}
@@ -1795,9 +1919,12 @@ def _build_part(info, views, depth_mm, cavity, clearance_mm, wall_mm, mirror, up
         rim = _thin_rim(solid)
         if rim is not None:
             info["warnings"].append(
-                "The open edge thins to under {:.1f} mm where the outer bottom corner is rounded "
-                "— thinner than {} mm prints unreliably. Square off the bottom corners of the "
-                "Side/End outline, or use a thicker wall.".format(rim, THIN_WALL_MM))
+                # Said as what the owner sees: they rounded nothing on purpose, and a trace
+                # that softens a sharp bottom corner is the usual cause.
+                "The open edge thins to under {:.1f} mm in places (thinner than {} mm prints "
+                "unreliably): the Side/End outline's bottom corners are rounded, often by the "
+                "trace softening a sharp corner. Make them sharp (✨ Tidy → Straighten), or use "
+                "a thicker wall.".format(rim, THIN_WALL_MM))
 
     if cavity:
         role = cavity.get("view")
@@ -1883,6 +2010,8 @@ def _build_part(info, views, depth_mm, cavity, clearance_mm, wall_mm, mirror, up
                     f"reliably. Reduce the clearance or check the cavity's size.")
 
     if plan is not None:
+        if shell_wall is not None and not shaped:
+            solid = _plain_posts(solid, outer, vs, plan, size, shell_wall, info, notes)
         solid = _cut_features(solid, outer, plan, size, shell_wall, open_top, info, notes)
     solid = _cut_view_holes(solid, vs, size, info, notes)
     if open_top:
@@ -1960,6 +2089,9 @@ def _build_part(info, views, depth_mm, cavity, clearance_mm, wall_mm, mirror, up
                 "at an angle (its top edge is then the far side of the deck). Retake it square-on, "
                 "or remove that view (✕) and type the height instead — with the long edge radius "
                 "and end slope for the rounded edges.".format(100.0 * on_bed / deck, nm, nm))
+    if chamfer and for_print:
+        # After the bed check, which measures the deck as designed, not the chamfered first layer.
+        solid = _apply_bed_chamfer(solid, chamfer, preview, info, notes)
     info["orientation"] = _orientation(is_shell, turned, for_print, flat_ok, open_top=o_top)
     if is_shell:
         notes.insert(0, "{}; downloads {}.".format(_shell_note(shell_wall, o_top), info["orientation"]))
@@ -1999,6 +2131,14 @@ def _build_part(info, views, depth_mm, cavity, clearance_mm, wall_mm, mirror, up
     return out
 
 
+def _reflect_y_tris(tris: np.ndarray) -> np.ndarray:
+    """Reflect across Y about the box centre and reverse each triangle (normals outward)."""
+    t = np.array(tris, dtype=np.float64, copy=True)
+    y = t[:, :, 1]
+    t[:, :, 1] = (float(y.min()) + float(y.max())) - y
+    return t[:, ::-1, :]
+
+
 def _mirror_tris(tris: np.ndarray) -> np.ndarray:
     """Mirror across X and reverse each triangle, so the normals stay outward."""
     t = np.array(tris, dtype=np.float64, copy=True)
@@ -2008,11 +2148,7 @@ def _mirror_tris(tris: np.ndarray) -> np.ndarray:
 
 
 def _preview_from_tris(tris: np.ndarray, vs: Dict[str, View], cav) -> Dict[str, Any]:
-    mesh = mf.Mesh(vert_properties=np.asarray(tris, np.float32).reshape(-1, 3),
-                   tri_verts=np.arange(len(tris) * 3, dtype=np.uint32).reshape(-1, 3))
-    merged = mesh.merge()
-    # manifold3d 4 returns the merged copy; 3.x merged in place and returned a bool.
-    man = mf.Manifold(merged if isinstance(merged, mf.Mesh) else mesh)
+    man = _as_manifold(tris)
     return {"views": {role: {"outline": (np.round(vs[role].pts, 3).tolist() if role in vs else None),
                              "result": _silhouette(man, role)} for role in ROLES},
             "cavity": cav, "size_mm": None, "mesh": _mesh_json(tris)}

@@ -6,7 +6,7 @@
  * (fit_profile.py, GET/POST /api/fit/profiles). The active one is cached here:
  *
  *   CalibFit.active()    -> {name, printer, material, hole_comp_mm, slip_mm, snug_mm, press_mm,
- *                            shrink_xy_pct, shrink_z_pct, bed_mm: [x, y, z], updated} or null
+ *                            shrink_xy_pct, shrink_z_pct, bed_chamfer_mm, bed_mm: [x, y, z], updated} or null
  *                           (null until the profiles have loaded, or with no server). The
  *                           Build panel's body() sends its hole_comp_mm / shrink as fit_profile,
  *                           and its bed sets the "needs N pieces" line once the profile has been
@@ -14,7 +14,10 @@
  *                           panel's own fields).
  *   CalibFit.profiles()  -> {name: profile} (a copy), CalibFit.activeName()
  *   CalibFit.load(force) -> Promise of {active, profiles}; fires 'camscan-fit-changed'.
- *   CalibFit.open()      -> the 🎯 Printer fit panel (Settings, and the Build panel's bed row).
+ *   CalibFit.open(where) -> the 🎯 Printer fit panel (Settings, and the Build panel's bed row);
+ *                           where 'coupon' scrolls to the test coupon.
+ *   CalibFit.measured()  -> true once the profile in use has been saved (not the built-in guess).
+ *   CalibFit.pinFits()   -> {slip_mm, snug_mm, press_mm} a pin hole is cut with (Default's if none).
  *   CalibFit.results(r)  -> the coupon's readings turned into profile values (pure):
  *                           r = {pin, slip, snug, press: notch counts, bar: the 100 mm bar as
  *                           measured, z: the 10 mm height as measured} ->
@@ -22,7 +25,7 @@
  *                           shrink_z_pct} (only those given), lines: [..], errors: [..]}.
  *   CalibFit.checkSection() -> the Build panel's 📄 fit check block (POST /api/fitcheck with
  *                           the build's own body plus fitcheck {view, kind, paper, mirror}).
- *   CalibFit.fitcheck(kind, {view, paper, mirror}) -> Promise of {ok, name, info} or
+ *   CalibFit.fitcheck(kind, {view, paper, mirror, numbers}) -> Promise of {ok, name, info} or
  *                           {ok: false, status, reason}; downloads the file.
  *
  * Log events: 'fit_profile_saved' {name, active}, 'fit_coupon' {pin_mm, peg_mm, ok},
@@ -32,15 +35,21 @@
   'use strict';
 
   var FIELDS = [
-    // [key, label, lo, hi, step, unit]
-    ['hole_comp_mm', 'Hole compensation', -0.5, 1.5, 0.05, 'mm'],
-    ['slip_mm', 'Slip fit — slides freely', 0, 1.5, 0.05, 'mm'],
-    ['snug_mm', 'Snug fit — pushes in by hand', 0, 1.5, 0.05, 'mm'],
-    ['press_mm', 'Press fit — needs pressing', 0, 1.5, 0.05, 'mm'],
+    // [key, label, lo, hi, step, unit, one-line hint, the built-in Default's value]. The hint
+    // is on screen, not a tooltip: the owner works on an iPhone, where a title never shows.
+    ['hole_comp_mm', 'Hole compensation', -0.5, 1.5, 0.05, 'mm', 'Added to every typed hole: holes print small. From the coupon\'s front row.', 0.2],
+    ['slip_mm', 'Slip fit — slides freely', 0, 1.5, 0.05, 'mm', 'Extra over a pin\'s ⌀ for a hole it slides in (🔩 Holes → Pin).', 0.4],
+    ['snug_mm', 'Snug fit — pushes in by hand', 0, 1.5, 0.05, 'mm', 'Extra over a pin\'s ⌀ for a hole it pushes into and stays.', 0.2],
+    ['press_mm', 'Press fit — needs pressing', 0, 1.5, 0.05, 'mm', 'Extra over a pin\'s ⌀ for a hole it is pressed or tapped into.', 0],
     // Profiles take shrink from -2 to 3 %, inside the builder's -2 to 5 %.
-    ['shrink_xy_pct', 'Shrink across (XY)', -2, 3, 0.05, '%'],
-    ['shrink_z_pct', 'Shrink in height (Z)', -2, 3, 0.05, '%'],
+    ['shrink_xy_pct', 'Shrink across (XY)', -2, 3, 0.05, '%', 'The STL is made this much bigger across, so it cools to size.', 0],
+    ['shrink_z_pct', 'Shrink in height (Z)', -2, 3, 0.05, '%', 'The same for the height.', 0],
+    // The first layer is squashed onto the bed and spreads ~0.2-0.4 mm, so holes that open on
+    // the bed print tight and the bottom edge grows a lip; a small 45° chamfer there takes the
+    // squash (the server cuts it in the STL only: fit_profile.py, solid_export.bed_chamfer).
+    ['bed_chamfer_mm', 'First-layer chamfer', 0, 1.5, 0.05, 'mm', 'Stops the first layer squashing holes and edges tight. 0 = off.', 0.4],
   ];
+  var DEFAULTS = {}; FIELDS.forEach(function(f){ DEFAULTS[f[0]] = f[7]; });
   var BED = [50, 1000];
   var SHRINK_MIN = -2;                      // part_builder's lower limit (hole_features.SHRINK_RANGE)
   var PAPER_KEY = 'camscan.fitPaper';
@@ -98,6 +107,15 @@
     return a;
   }
   function profiles(){ return state ? copy(state.profiles) : {}; }
+  // Has the printer in use been measured? The built-in Default is never saved (no `updated`):
+  // its slip / snug / press are a guess for a typical FDM printer, which 🔩 Holes says.
+  function measured(){ var a = active(); return !!(a && a.updated); }
+  // The pin fits the server will cut with: the active profile's, else the Default's.
+  function pinFits(){
+    var a = active() || {}, out = {};
+    ['slip_mm', 'snug_mm', 'press_mm'].forEach(function(k){ var x = Number(a[k]); out[k] = (a[k] != null && isFinite(x)) ? x : DEFAULTS[k]; });
+    return out;
+  }
   function post(payload){
     return fetch(apiUrl('api/fit/profiles'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
       .then(function(r){
@@ -168,7 +186,21 @@
     '#cal-fit button.prim{background:#00d4ff;color:#000;border:none;}' +
     '#cal-fit ol{margin:4px 0;padding-left:20px;color:#b8c9d1;font-size:12.5px;}' +
     '#cal-fit .cf-msg{min-height:18px;font-size:12.5px;margin:6px 0 0;}' +
-    '#cal-fit hr{border:none;border-top:1px solid #22303a;margin:14px 0 0;}';
+    '#cal-fit hr{border:none;border-top:1px solid #22303a;margin:14px 0 0;}' +
+    '#cal-fit .cf-hint{color:#8ea3ad;font-size:11.5px;line-height:1.35;}' +
+    '#cal-fit .cf-save{display:flex;flex-wrap:wrap;gap:8px;align-items:flex-end;margin:8px 0 0;}' +
+    '#cal-fit input[type=checkbox]{width:20px;height:20px;margin:0;flex:none;}' +
+    // Save / Close stay at the bottom of the sheet while it scrolls, with Save's answer beside them.
+    '#cal-fit .cf-acts{position:sticky;bottom:-14px;z-index:1;background:#0f1418;margin:10px -16px -14px;padding:8px 16px 10px;' +
+    'border-top:1px solid #22303a;border-radius:0 0 14px 14px;}' +
+    '#cal-fit .cf-acts .cf-msg{margin:4px 0 0;}' +
+    // The coupon's readings, two to a line so the labels and boxes line up.
+    '#cal-fit .cf-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 10px;margin:6px 0;align-items:start;}' +
+    // Labels on top, two lines tall and sat on the box, the help under it: labels that wrapped
+    // to different heights left the boxes ragged (on a 1366 px screen Hole compensation's box
+    // was 18 px above Slip's, Press's 18 px below Shrink's).
+    '#cal-fit .cf-grid .cf-lt{min-height:2.7em;display:flex;align-items:flex-end;}' +
+    '#cal-fit .cf-grid3{grid-template-columns:repeat(3,minmax(0,1fr));}';
 
   function el(tag, attrs, text){
     var e = document.createElement(tag);
@@ -178,12 +210,14 @@
     if(text != null) e.textContent = text;
     return e;
   }
-  function field(label, id, type, attrs){
-    var w = el('label', { className: 'cf-f' }, label);
+  function field(label, id, type, attrs, hint){
+    var w = el('label', { className: 'cf-f' });
+    w.appendChild(el('span', { className: 'cf-lt' }, label));
     w.htmlFor = id;
     var i = el('input', Object.assign({ type: type || 'text', id: id }, attrs || {}));
     if(type !== 'text') i.setAttribute('inputmode', 'decimal');
     w.appendChild(i);
+    if(hint) w.appendChild(el('span', { className: 'cf-hint' }, hint));
     return { wrap: w, el: i };
   }
   function msg(back, text, bad){
@@ -198,7 +232,8 @@
   }
   function onKey(e){ if(e.key === 'Escape'){ e.stopPropagation(); close(); } }
 
-  function open(){
+  // where: 'coupon' scrolls to the test coupon (🔩 Holes' "measure your printer" link).
+  function open(where){
     close();
     if(!document.getElementById('cal-fit-style')){
       var st = el('style', { id: 'cal-fit-style' }); st.textContent = CSS; document.head.appendChild(st);
@@ -206,9 +241,10 @@
     var back = el('div', { id: 'cal-fit', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Printer fit' });
     back.addEventListener('click', function(e){ if(e.target === back) close(); });
     var card = el('div', { className: 'cf-card' }); back.appendChild(card);
-    card.append(el('h3', null, '🎯 Printer fit'),
-                el('p', { className: 'cf-sub' }, 'Each printer and plastic prints holes a little small and shrinks a little. ' +
-                  'Measure it once with the test coupon below: typed holes are widened and the STL is scaled to suit.'));
+    var hTitle = el('h3', null, '🎯 Printer fit');
+    var pSub = el('p', { className: 'cf-sub' }, 'Each printer and plastic prints holes a little small and shrinks a little. ' +
+                  'Measure it once with the test coupon: 1) print it, 2) measure it, 3) work out the numbers, 4) save.');
+    card.append(hTitle, pSub);
 
     // Which profile, and whether builds use it.
     var top = el('div', { className: 'cf-row' });
@@ -220,40 +256,56 @@
     useL.append(use, document.createTextNode('Use this profile for builds'));
     card.append(top, useL);
 
-    var row1 = el('div', { className: 'cf-row' });
+    // Printer and Plastic are notes stored in the profile picked above. With 'P1S ASA — in use'
+    // picked they showed only 'e.g. Bambu P1S', and it was unclear whether typing renamed it or
+    // made a new one: they are filled from the profile (or from its name) and the line under
+    // them says typing here changes this profile.
+    var row1 = el('div', { className: 'cf-grid' });
     var fPrinter = field('Printer', 'cal-fit-printer', 'text', { maxlength: '60', placeholder: 'e.g. Bambu P1S' });
     var fMaterial = field('Plastic', 'cal-fit-material', 'text', { maxlength: '60', placeholder: 'e.g. ASA' });
     row1.append(fPrinter.wrap, fMaterial.wrap);
-    card.appendChild(row1);
+    var whoHint = el('div', { id: 'cal-fit-who', className: 'cf-hint' });
+    card.append(row1, whoHint);
     var nums = {};
-    var row2 = el('div', { className: 'cf-row' });
+    var row2 = el('div', { className: 'cf-grid' });
     FIELDS.forEach(function(f){
-      var x = field(f[1] + ' (' + f[5] + ')', 'cal-fit-' + f[0], 'number', { step: String(f[4]), min: String(f[2]), max: String(f[3]) });
+      var x = field(f[1] + ' (' + f[5] + ')', 'cal-fit-' + f[0], 'number', { step: String(f[4]), min: String(f[2]), max: String(f[3]) }, f[6]);
       nums[f[0]] = x.el; row2.appendChild(x.wrap);
     });
     card.appendChild(row2);
-    var row3 = el('div', { className: 'cf-row' });
+    var row3 = el('div', { className: 'cf-grid cf-grid3' });
     var beds = ['x', 'y', 'z'].map(function(a, i){
       var x = field(['Bed width', 'Bed depth', 'Build height'][i] + ' (mm)', 'cal-fit-bed-' + a, 'number', { step: '1', min: '50', max: '1000' });
       row3.appendChild(x.wrap); return x.el;
     });
     card.appendChild(row3);
     var acts = el('div', { className: 'cf-row' });
+    var actsBox = el('div', { className: 'cf-acts' });
     var bSave = el('button', { type: 'button', id: 'cal-fit-save', className: 'prim' }, 'Save');
     var bDel = el('button', { type: 'button', id: 'cal-fit-delete' }, 'Delete');
     var bClose = el('button', { type: 'button', id: 'cal-fit-close' }, 'Close');
     acts.append(bSave, bDel, bClose);
-    card.append(acts, el('div', { id: 'cal-fit-msg', className: 'cf-msg', role: 'status' }));
+    actsBox.append(acts, el('div', { id: 'cal-fit-msg', className: 'cf-msg', role: 'status' }));
+    card.append(actsBox);
 
     // The test coupon.
-    card.appendChild(el('hr'));
-    card.append(el('h4', null, 'Test coupon'));
+    var hr1 = el('hr');
+    card.appendChild(hr1);
+    var hCoupon = el('h4', { id: 'cal-fit-coupon-head' }, '1 · Print the test coupon');
+    card.append(hCoupon);
     var crow = el('div', { className: 'cf-row' });
     var fPin = field('Steel pin or drill bit (mm)', 'cal-fit-pin', 'number', { step: '0.5', min: '3', max: '12', value: '5' });
-    var fPeg = field('Peg (mm)', 'cal-fit-peg', 'number', { step: '0.5', min: '3', max: '16', value: '8' });
+    var fPeg = field('Size of the peg it prints (mm)', 'cal-fit-peg', 'number', { step: '0.5', min: '3', max: '16', value: '8' });
     crow.append(fPin.wrap, fPeg.wrap);
     var bCoupon = el('button', { type: 'button', id: 'cal-fit-coupon' }, '⬇ Download test coupon');
-    card.append(crow, bCoupon);
+    // Its own message beside it: "Saved fit-coupon.stl" under the Save button read as if the
+    // profile had been saved.
+    var couponMsg = el('span', { id: 'cal-fit-coupon-msg', className: 'cf-msg', role: 'status' });
+    couponMsg.style.marginLeft = '8px';
+    var cbRow = el('div', { className: 'cf-row' }); cbRow.style.alignItems = 'center';
+    cbRow.append(bCoupon, couponMsg);
+    function cMsg(t, bad){ couponMsg.textContent = t || ''; couponMsg.style.color = bad ? '#f0b9a6' : '#9fe6c2'; }
+    card.append(crow, cbRow);
     var how = el('ol', { id: 'cal-fit-how' });
     ['Print it with the printer and plastic of this profile.',
      'Push a steel pin or drill bit of that size into the front row of holes. The first hole it slides into is your hole ' +
@@ -264,8 +316,9 @@
     card.appendChild(how);
 
     // Enter results.
-    card.append(el('h4', null, 'Enter results'));
-    var rrow = el('div', { className: 'cf-row' });
+    var hResults = el('h4', null, '2 · Measure it and enter the results');
+    card.append(hResults);
+    var rrow = el('div', { className: 'cf-grid' });
     var R = {
       pin: field('Pin slides into the hole with … notches', 'cal-fit-r-pin', 'number', { step: '1', min: '0', max: '5' }),
       slip: field('Peg slides freely: notches', 'cal-fit-r-slip', 'number', { step: '1', min: '0', max: '6' }),
@@ -275,7 +328,7 @@
       z: field('10 mm height measured (mm)', 'cal-fit-r-z', 'number', { step: '0.01', placeholder: 'e.g. 9.95' }),
     };
     Object.keys(R).forEach(function(k){ rrow.appendChild(R[k].wrap); });
-    var bWork = el('button', { type: 'button', id: 'cal-fit-r-apply' }, 'Work it out');
+    var bWork = el('button', { type: 'button', id: 'cal-fit-r-apply' }, '3 · Work it out');
     var rOut = el('div', { id: 'cal-fit-r-out', className: 'cf-msg' });
     card.append(rrow, bWork, rOut);
 
@@ -284,10 +337,25 @@
       var all = state ? state.profiles : {};
       var p = all[name] || all.Default || {};
       fName.wrap.style.display = name === '__new__' ? '' : 'none';
-      fPrinter.el.value = name === '__new__' ? '' : (p.printer || '');
-      fMaterial.el.value = name === '__new__' ? '' : (p.material || '');
-      FIELDS.forEach(function(f){ nums[f[0]].value = p[f[0]] != null ? String(p[f[0]]) : ''; });
+      // A profile saved with only a name ('P1S ASA') offers its words as the printer and plastic.
+      var words = String(name || '').split(/\s+/);
+      var guessP = !p.printer && !p.material && name !== 'Default' && words.length === 2;
+      fPrinter.el.value = name === '__new__' ? '' : (p.printer || (guessP ? words[0] : ''));
+      fMaterial.el.value = name === '__new__' ? '' : (p.material || (guessP ? words[1] : ''));
+      whoHint.textContent = name === '__new__' ? 'Saved with the new profile.' :
+        'Part of “' + name + '”: Save changes this profile. To keep it and make another, pick “+ New printer profile…”.';
+      // A profile saved before a field existed (bed_chamfer_mm) shows the Default's value, as
+      // the server reads it, not an empty box that Save then refuses.
+      var d = all.Default || DEFAULTS;
+      FIELDS.forEach(function(f){
+        var x = p[f[0]] != null ? p[f[0]] : d[f[0]] != null ? d[f[0]] : f[7];
+        nums[f[0]].value = x != null ? String(x) : '';
+      });
       var b = Array.isArray(p.bed_mm) ? p.bed_mm : [256, 256, 256];
+      // A bed typed in the Build dialog before it moved here, until a profile is saved.
+      if(!p.updated && name !== '__new__'){
+        try{ var lb = JSON.parse(localStorage.getItem('camscan.printBed')); if(Array.isArray(lb) && lb[0] > 0 && lb[1] > 0) b = [lb[0], lb[1], b[2]]; }catch(e){}
+      }
       beds.forEach(function(e, i){ e.value = b[i] != null ? String(b[i]) : ''; });
       use.checked = name === '__new__' ? true : (state && state.active === name);
       bDel.style.display = (name === '__new__' || name === 'Default') ? 'none' : '';
@@ -326,19 +394,26 @@
       });
       return bad || p;
     }
+    // `name`: the profile to save the fields as. `say`: where the answer goes (the message
+    // under Save, or the one under the coupon's results, 700 px further down on a phone).
+    function saveAs(name, say, btn){
+      say = say || function(t, bad){ msg(back, t, bad); };
+      var p = read();
+      if(typeof p === 'string'){ say(p, true); return Promise.resolve(false); }
+      if(btn) btn.disabled = true;
+      return post({ name: name, profile: p, active: !!use.checked })
+        .then(function(){
+          options(name);
+          say('Saved “' + name + '”.' + (state.active === name ? ' Builds use it now.' : ''));
+          log('fit_profile_saved', { name: name, active: state.active === name });
+          return true;
+        }, function(e){ say(e.message, true); return false; })
+        .then(function(ok){ if(btn) btn.disabled = false; return ok; });
+    }
     bSave.onclick = function(){
       var name = sel.value === '__new__' ? fName.el.value.trim() : sel.value;
       if(!name){ msg(back, 'Give the new profile a name.', true); try{ fName.el.focus(); }catch(e){} return; }
-      var p = read();
-      if(typeof p === 'string'){ msg(back, p, true); return; }
-      bSave.disabled = true;
-      post({ name: name, profile: p, active: !!use.checked })
-        .then(function(){
-          options(name);
-          msg(back, 'Saved “' + name + '”.' + (state.active === name ? ' Builds use it now.' : ''));
-          log('fit_profile_saved', { name: name, active: state.active === name });
-        }, function(e){ msg(back, e.message, true); })
-        .then(function(){ bSave.disabled = false; });
+      saveAs(name, null, bSave);
     };
     bDel.onclick = function(){
       var name = sel.value;
@@ -351,20 +426,21 @@
       var pin = num(fPin.el.value), peg = num(fPeg.el.value);
       if(pin == null) pin = 5;
       if(peg == null) peg = 8;
-      if(isNaN(pin) || pin < 3 || pin > 12){ msg(back, 'Pin size: from 3 to 12 mm.', true); return; }
-      if(isNaN(peg) || peg < 3 || peg > 16){ msg(back, 'Peg size: from 3 to 16 mm.', true); return; }
-      bCoupon.disabled = true; msg(back, 'Making the coupon…');
+      if(isNaN(pin) || pin < 3 || pin > 12){ cMsg('Pin size: from 3 to 12 mm.', true); return; }
+      if(isNaN(peg) || peg < 3 || peg > 16){ cMsg('Peg size: from 3 to 16 mm.', true); return; }
+      bCoupon.disabled = true; cMsg('Making the coupon…');
       fetch(apiUrl('api/fit/coupon'), { method: 'POST', headers: { 'Content-Type': 'application/json' },
                                         body: JSON.stringify({ pin_mm: pin, peg_mm: peg }) })
         .then(function(r){
           if(!r.ok) return r.text().then(function(t){ throw new Error(t || ('The server said ' + r.status + '.')); });
           return r.blob().then(function(blob){
             save(blob, 'fit-coupon.stl');
-            msg(back, 'Saved fit-coupon.stl — for a ' + pin + ' mm pin and a ' + peg + ' mm peg.');
+            var an = function(x){ return /^(8|11|18)(\.|$)/.test(String(x)) ? 'an ' : 'a '; };
+            cMsg('Downloaded fit-coupon.stl — for ' + an(pin) + pin + ' mm pin and ' + an(peg) + peg + ' mm peg.');
             log('fit_coupon', { pin_mm: pin, peg_mm: peg, ok: true });
           });
         })
-        .catch(function(e){ msg(back, String(e.message || e).replace(/^Invalid input:\s*/, ''), true); log('fit_coupon', { pin_mm: pin, peg_mm: peg, ok: false }); })
+        .catch(function(e){ cMsg(String(e.message || e).replace(/^Invalid input:\s*/, ''), true); log('fit_coupon', { pin_mm: pin, peg_mm: peg, ok: false }); })
         .then(function(){ bCoupon.disabled = false; });
     };
     bWork.onclick = function(){
@@ -376,10 +452,50 @@
       if(!keys.length){ rOut.style.color = '#f0b9a6'; rOut.textContent = 'Type at least one reading from the coupon.'; return; }
       keys.forEach(function(k){ if(nums[k]) nums[k].value = String(res.values[k]); });
       rOut.style.color = '#9fe6c2';
-      rOut.textContent = res.lines.join(' ') + ' Filled in above — press Save to keep it.';
+      rOut.textContent = res.lines.join(' ') + ' Filled in above.';
       log('fit_results', { fields: keys });
+      saveHere();
     };
+    // Save right under the results: on a phone the Save button is ~700 px further up. Shrink
+    // belongs to one printer with one plastic, so saving over the unnamed Default is offered a
+    // name first (a later ASA job must not pick up PETG's numbers without anyone knowing).
+    var rSave = el('div', { id: 'cal-fit-r-saverow', className: 'cf-save' });
+    card.appendChild(rSave);
+    function rSay(t, bad){ rOut.style.color = bad ? '#f0b9a6' : '#9fe6c2'; rOut.textContent = t; if(!bad) rSave.innerHTML = ''; }
+    function saveHere(){
+      rSave.innerHTML = '';
+      var cur = sel.value;
+      var unnamed = (cur === 'Default' || cur === '__new__') && !fPrinter.el.value.trim() && !fMaterial.el.value.trim();
+      if(cur === '__new__' || unnamed){
+        var nf = field('Name this profile (e.g. P1S ASA)', 'cal-fit-r-name', 'text', { maxlength: '40', placeholder: 'printer and plastic' });
+        nf.wrap.style.flex = '1 1 200px';
+        var bNew = el('button', { type: 'button', id: 'cal-fit-r-savenew', className: 'prim' }, '💾 Save as a new profile');
+        bNew.onclick = function(){
+          var nm = nf.el.value.trim();
+          if(!nm){ rSay('Type a name first, e.g. “P1S ASA”.', true); try{ nf.el.focus(); }catch(e){} return; }
+          use.checked = true;
+          saveAs(nm, rSay, bNew);
+        };
+        rSave.append(nf.wrap, bNew);
+        if(cur === 'Default'){
+          var bDef = el('button', { type: 'button', id: 'cal-fit-r-savedef' }, 'Save over Default');
+          bDef.onclick = function(){ saveAs('Default', rSay, bDef); };
+          rSave.appendChild(bDef);
+        }
+      }else{
+        var bTo = el('button', { type: 'button', id: 'cal-fit-r-save', className: 'prim' }, '💾 Save to “' + cur + '”');
+        bTo.onclick = function(){ saveAs(cur, rSay, bTo); };
+        rSave.appendChild(bTo);
+      }
+    }
 
+    // In the order the job is done: which profile, 1) print the coupon, 2) measure it and
+    // enter the readings, 3) work it out (fills the numbers in), then the numbers and bed, and
+    // Save / Close pinned at the bottom. Save and Close sat above the coupon, and the coupon,
+    // step 1, came after the numbers it produces.
+    var hNums = el('h4', null, '4 · The numbers (Work it out fills them in) and Save');
+    card.append(hTitle, pSub, top, useL, row1, hr1, hCoupon, crow, cbRow, how, hResults, rrow, bWork, rOut, rSave,
+                hNums, row2, row3, actsBox);
     document.body.appendChild(back);
     document.addEventListener('keydown', onKey, true);
     options();
@@ -389,7 +505,10 @@
     load(true).then(function(){
       if(document.getElementById('cal-fit') === back && !typed) options(sel.value);
     });
-    try{ sel.focus(); }catch(e){}
+    try{
+      if(where === 'coupon') hCoupon.scrollIntoView({ block: 'start' });
+      else sel.focus();
+    }catch(e){}
     return back;
   }
 
@@ -401,8 +520,12 @@
 
   // ---- 📄 fit check (the Build panel) ----------------------------------------------------
   function defaultPaper(lang){
-    if(lang == null){                         // the last paper chosen here, else the browser's language
+    // The page's own default is the last paper chosen (here or in ⚙️ Settings), else A4: an
+    // iPhone set to English (US) outside the US gave Letter, which prints the 1:1 sheet on the
+    // wrong paper. A language passed in still maps to its region's paper (Settings' hint).
+    if(lang == null){
       try{ var s = localStorage.getItem(PAPER_KEY); if(s === 'a4' || s === 'letter') return s; }catch(e){}
+      return 'a4';
     }
     var l = String(lang != null ? lang : (navigator.language || '')).replace('_', '-');
     var region = (l.split('-')[1] || '').toUpperCase();
@@ -435,8 +558,20 @@
     var b;
     try{ b = P.body(false); }catch(e){ return Promise.resolve({ ok: false, status: 0, reason: 'Assign an outline to a view first.' }); }
     var fc = { view: opts.view || 'top', kind: kind, paper: opts.paper || defaultPaper(), mirror: !!opts.mirror };
+    // The plate's raised hole numbers (fitcheck.py): on unless switched off; only a plate has them.
+    if(kind === 'plate') fc.numbers = opts.numbers !== false;
+    // The sheet's header names the part (and the job), next to the date the server adds: a
+    // printed template with only "Hole check" on it could be any job's.
+    try{
+      var J = window.CalibJob, pn = J && J.partName ? J.partName() : '', jid = J && J.id ? J.id() : '';
+      fc.title = String(pn || ((NAME[fc.view] || 'Top') + ' holes')).slice(0, 60);
+      // The job id ('mxwpode0') means nothing on paper: it goes on the header only beside a
+      // part name, to tell two prints of the same part apart. No name: 'Top holes - <date>'.
+      if(jid && pn) fc.job = String(jid).replace(/^job-/i, '').slice(0, 40);
+    }catch(e){}
     b.fitcheck = fc;
     var ev = { view: fc.view, file: kind, paper: fc.paper, mirror: fc.mirror };   // not 'kind': that is the event's own
+    if(kind === 'plate') ev.numbers = fc.numbers;
     return fetch(apiUrl('api/fitcheck'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b) })
       .then(function(r){
         if(!r.ok){
@@ -471,8 +606,19 @@
     if(i.skipped) bits.push(i.skipped + ' outside the part, left out');
     var out = '✓ Saved ' + esc(res.name) + (bits.length ? ' — ' + esc(bits.join(', ')) : '') + '.';
     if(kind === 'pdf') out += ' Print it at 100% (actual size) and check the 100 mm bar.';
-    if(kind === 'plate') out += ' Print it flat; it takes minutes.';
-    (i.warnings || []).slice(0, 4).forEach(function(w){ out += '<br>⚠️ ' + esc(w); });
+    if(kind === 'plate'){
+      out += ' Print it flat; it takes minutes.';
+      // Which way up it is read, as the PDF says it: the numbers and the arrow's barb only read
+      // right with the plate the right face up, so a plate turned over is seen to be.
+      if(i.numbers) out += ' The holes are numbered as in 🔩 Holes.';
+      if(i.side) out += ' ' + esc(i.side);
+      if(i.face_up) out += '<br><span style="color:#9fb2bb;">' + esc(i.face_up) + '</span>';
+      if(i.bed_chamfer_mm > 0) out += '<br><span style="color:#9fb2bb;">First-layer chamfer ' + Number(i.bed_chamfer_mm).toFixed(1) + ' mm.</span>';
+    }
+    // Only the check's own warnings: the part's build notes (the open edge, the bed…) are in
+    // the Build dialog already, and repeated here they read as problems with the check.
+    (i.warnings || []).filter(function(w){ return !/open edge|deck|bed chamfer|supports/i.test(String(w)); })
+      .slice(0, 4).forEach(function(w){ out += '<br>⚠️ ' + esc(w); });
     return out;
   }
 
@@ -500,7 +646,9 @@
 
     var row = el('div'); row.style.cssText = 'display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;';
     var vSel = el('select', { id: 'cal-fit-check-view', 'aria-label': 'Which view' }); vSel.style.cssText = SEL;
-    roles.forEach(function(r){
+    // Only views that have holes: 'Side — 0 holes' was offered beside the Top's 5.
+    var withHoles = roles.filter(function(r){ return counts[r] > 0; });
+    (withHoles.length ? withHoles : roles).forEach(function(r){
       vSel.appendChild(el('option', { value: r }, NAME[r] + ' — ' + counts[r] + ' hole' + (counts[r] === 1 ? '' : 's')));
     });
     vSel.value = pickView(views);
@@ -508,11 +656,21 @@
     ['a4', 'letter'].forEach(function(k){ pSel.appendChild(el('option', { value: k }, PAPER_NAME[k])); });
     pSel.value = defaultPaper();
     pSel.onchange = function(){ try{ localStorage.setItem(PAPER_KEY, pSel.value); }catch(e){} };
-    var mL = el('label'); mL.style.cssText = 'display:inline-flex;align-items:center;gap:6px;min-height:44px;cursor:pointer;font-size:12.5px;';
-    var mir = el('input', { type: 'checkbox', id: 'cal-fit-check-mirror' });
-    mL.append(mir, document.createTextNode('Mirror — for holding against the back face'));
-    row.append(vSel, pSel, mL);
+    // Mirror applies to the paper and the plate alike (fitcheck.py), so one box for both.
+    function box(id, text, on){
+      var l = el('label'); l.style.cssText = 'display:inline-flex;align-items:center;gap:8px;min-height:44px;cursor:pointer;font-size:12.5px;';
+      var c = el('input', { type: 'checkbox', id: id }); c.checked = !!on; c.style.cssText = 'width:20px;height:20px;margin:0;flex:none;';
+      l.append(c, document.createTextNode(text));
+      return { wrap: l, el: c };
+    }
+    var mirB = box('cal-fit-check-mirror', 'Mirror (paper and plate) — to hold against the back face', false), mir = mirB.el;
+    var numB = box('cal-fit-check-numbers', 'Number the holes on the plate', true), nums = numB.el;
+    row.append(vSel, pSel, mirB.wrap, numB.wrap);
     wrap.appendChild(row);
+    var oh = el('div', { id: 'cal-fit-check-opthint' }, 'Mirror when the paper or plate goes on the face away from the camera. ' +
+                'The plate\'s numbers are 5 mm tall and match the holes\' numbers here and on the PDF.');
+    oh.style.cssText = 'font-size:11.5px;color:#7f9aa5;line-height:1.4;margin:0 0 2px;';
+    wrap.appendChild(oh);
 
     var acts = el('div'); acts.style.cssText = 'display:flex;flex-wrap:wrap;gap:8px;margin:8px 0 2px;';
     var st = el('div', { id: 'cal-fit-check-status', role: 'status' });
@@ -525,7 +683,7 @@
         var all = acts.querySelectorAll('button');
         Array.prototype.forEach.call(all, function(x){ x.disabled = true; });
         st.style.color = '#9fb2bb'; st.textContent = 'Making the ' + KIND_NAME[k[0]] + '…';
-        fitcheck(k[0], { view: vSel.value, paper: pSel.value, mirror: mir.checked }).then(function(res){
+        fitcheck(k[0], { view: vSel.value, paper: pSel.value, mirror: mir.checked, numbers: nums.checked }).then(function(res){
           if(res.ok){ st.style.color = '#9fe6c2'; st.innerHTML = doneText(k[0], res); }
           else{ st.style.color = '#f0b9a6'; st.textContent = res.reason; }
           Array.prototype.forEach.call(all, function(x){ x.disabled = false; });
@@ -538,6 +696,7 @@
   }
 
   window.CalibFit = { active: active, activeName: activeName, profiles: profiles, load: load, open: open, close: close,
+                      measured: measured, pinFits: pinFits, DEFAULTS: DEFAULTS,
                       save: function(name, profile, act){ return post({ name: name, profile: profile, active: act }); },
                       results: results, checkSection: checkSection, fitcheck: fitcheck,
                       defaultPaper: defaultPaper, pickView: pickView, holeCounts: holeCounts };

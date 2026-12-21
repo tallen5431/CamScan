@@ -254,10 +254,15 @@
 
       deleteSelected(){
         if(this.ann && this.ann.selectedId!=null){
+          const gone=this.ann.items.find(a => a.id === this.ann.selectedId);
           this._pushHistory();
           this.ann.items = this.ann.items.filter(a => a.id !== this.ann.selectedId);
           this.ann.selectedId = null;
           this.requestDraw();
+          // A hole or outline gone with one tap and no word looked like nothing happened, or
+          // like it could not come back: say what went, with Undo right there.
+          const what=gone && gone.type==='circle' ? 'Hole' : gone && gone.type==='polyline' && gone.closed ? 'Outline' : null;
+          if(what && this._toast) this._toast(what+' deleted', {autoMs:5000, action:{label:'Undo', fn:()=>{ if(this.undo) this.undo(); }}});
         }
       }
 
@@ -413,9 +418,11 @@
               const tol=this.vp.pxToImg(14*this.vp.dpr);
               const last=this.selectedPoints[this.selectedPoints.length-1];
               const first=this.selectedPoints[0];
-              if(this.opts.mode==='outline' && this.selectedPoints.length>=3 &&
-                 Math.hypot(p[0]-first[0], p[1]-first[1]) < tol){
-                return this.finishPolyline();
+              // A Path closed on its first point is an outline too: on a rubbing the owner
+              // went round the paper with Path, tapped the start, and got an open 5-point line
+              // that could not be used in the 3D part.
+              if(this.selectedPoints.length>=3 && Math.hypot(p[0]-first[0], p[1]-first[1]) < tol){
+                return this.finishPolyline(true);
               }
               if(Math.hypot(p[0]-last[0], p[1]-last[1]) < tol){
                 return this.finishPolyline();
@@ -858,10 +865,9 @@
             if(showLabels){
               let label=this._fmtLen(mm, pxLen);
               if(closed){
-                const unit=Units.get(this.opts.units);
-                label = this.isCalibrated()
-                  ? `⬡ peri ${this._fmtLen(mm, pxLen)} · A ${unit.areaFromMM2(Measure.polygonArea(mctx, pts)).toFixed(this._areaDp(unit))} ${unit.areaLabel}`
-                  : `⬡ outline`;
+                // Length × width (the box round it, turned to fit) is what fitting a part needs;
+                // perimeter and area meant nothing to the owner and are in the info sheet.
+                label = this.isCalibrated() ? this._fmtLW(mctx, pts) : `⬡ outline`;
               }
               // Anchor the label above the shape's bounding box (top-centre), NOT on a middle
               // vertex — so it floats clear above the part instead of covering the points you edit.
@@ -1073,7 +1079,9 @@
                         text:`profile ${this._fmtLen(mm,px)} · A ${ar.toFixed(this._areaDp(unit))} ${unit.areaLabel} · extruded ${d.toFixed(2)} ${unit.label} · vol ${vol.toFixed(1)} ${unit.areaLabel}·${unit.label}`,
                         copy:d.toFixed(3)};
               }
-              return {label:'Outline', text:`peri ${this._fmtLen(mm,px)} · A ${ar.toFixed(this._areaDp(unit))} ${unit.areaLabel}`, copy:unit.fromMM(mm).toFixed(3)}; }
+              // Length × width only: perimeter and area ("peri 1742.8 mm · A 68508 mm²")
+              // meant nothing to a parts maker, and the line ran off a phone's status bar.
+              return {label:'Outline', text:`${this._fmtLW(ctx, pts)}`, copy:unit.fromMM(mm).toFixed(3)}; }
             let pa=0; for(let i=0;i<pts.length;i++){ const q0=pts[i], q1=pts[(i+1)%pts.length]; pa+=q0[0]*q1[1]-q1[0]*q0[1]; } pa=Math.abs(pa)/2;
             return {label:'Outline', text:`peri ${Math.round(px)} px · A ${Math.round(pa)} px²`, copy:String(Math.round(px))};
           }
@@ -1134,12 +1142,21 @@
         const refPx=this._referenceExtentPx();
         if(this.opts.manualMmPerPx>0){
           if(this.opts.manualHomography){
-            const sq=!!(this._manualRef && this._manualRef.kind==='squared');
-            return { source: sq ? 'squared' : 'rect', refPx, refPickPx:1.0, perspective:true,
-                     text: sq ? 'ruler line, squared up — tilt corrected' : 'measured rectangle — tilt corrected' };
+            const ref=this._manualRef, sq=!!(ref && ref.kind==='squared');
+            if(sq){
+              const h=Number(ref.plane_mm)||0, D=Number(ref.plane_distance_mm), okD=D>0 && isFinite(D);
+              return { source:'squared', refPx, refPickPx:1.0, perspective:true,
+                       extraRel:(h && okD) ? this._faceFocalRel(h, D, ref.focal_source==='exif') : 0,
+                       text:'ruler line, squared up — tilt corrected' + (h ? ', moved to a face '+Math.abs(h)+' mm '+(h<0 ? 'below' : 'above')+
+                            ' the ruler'+(okD ? ' (camera ≈ '+Math.round(D)+' mm away)' : '') : '') };
+            }
+            return { source:'rect', refPx, refPickPx:1.0, perspective:true, text:'measured rectangle — tilt corrected' };
           }
+          const plane=this._lineScalePlane(), ph=plane ? plane.h : 0;
           return { source:'line', refPx, refPickPx:1.0, perspective:false,
-                   text:'ruler line — the ± assumes the photo was taken square-on (the marker card or Square up corrects tilt)' };
+                   extraRel:(ph && plane.Z>0) ? this._faceFocalRel(ph, plane.Z, plane.exif) : 0,
+                   text:'ruler line — the ± assumes the photo was taken square-on (the marker card or Square up corrects tilt)'+
+                        (ph ? '; moved to a face '+Math.abs(ph)+' mm '+(ph<0 ? 'below' : 'above')+' the ruler' : '') };
         }
         const persp=!!(this.data && this.data.homography);
         // The marker's corners are found to a fraction of a pixel (0.16 px on a clean render;
@@ -1153,7 +1170,23 @@
         const b=this.scaleBasis();
         if(!b) return null;
         return Geom.lengthUncertainty({ lengthPx, lengthMM, pickPx: pickPx || 1.0, refPx: b.refPx,
-                                        refPickPx: b.refPickPx, perspective: b.perspective });
+                                        refPickPx: b.refPickPx, perspective: b.perspective, extraRel: b.extraRel });
+      }
+      // The face-height correction's own doubt, relative (one sigma): it moves sizes by about
+      // h/(D-h), and D comes from the focal length, so it is as unsure as f is. EXIF's 35 mm
+      // equivalent is a whole number of mm (about ±2 % on a 26 mm lens); the assumed 68° view
+      // is good to about ±25 %, taken as two sigma. At 45 mm below a ruler 815 mm away that is
+      // a sigma of 0.1 % with lens data and 0.6 % without (the ± shown is two sigma).
+      _faceFocalRel(h, D, exif){
+        const d=D-h;
+        return (d>0 && isFinite(d)) ? Math.abs(h)/d*(exif ? 0.02 : 0.12) : 0;
+      }
+      // Where the current scale comes from: 'marker' | 'line' | 'squared' | 'rect', or null
+      // without one. For other modules (calib.part3d.js) that must tell a squared-up ruler
+      // from a paper rectangle without reading private fields.
+      scaleSource(){
+        const b=this.scaleBasis();
+        return b ? b.source : null;
       }
       // " ± 0.4" for a circle's diameter (its rim fitted from 2-3 taps: ends good to ~1 px).
       _circlePmText(a){
@@ -1318,13 +1351,18 @@
       getScaleInfo(){
         const s=this.getScale()||0; const unit=Units.get(this.opts.units);
         let source='none';
+        // Say what Square up really used: it said "from parallel sides" when it had used the
+        // ruler's own edges.
+        const sqRef=this._manualRef && this._manualRef.kind==='squared' ? this._manualRef.reference : null;
         if(this.opts.manualHomography) source=(this._manualRef && this._manualRef.kind==='squared')
-          ? 'ruler, squared up from parallel sides' : 'paper/rectangle';   // perspective flag conveys tilt-correction
-        else if(this.opts.manualMmPerPx) source='manual line';
+          ? (sqRef==='part' ? 'ruler, squared up from the part\'s parallel sides' : sqRef==='phone' ? 'ruler, squared up from the phone\'s tilt'
+             : 'ruler, squared up from the ruler\'s edges') : 'paper/rectangle';   // perspective flag conveys tilt-correction
+        else if(this.opts.manualMmPerPx) source='ruler line';
         else if(this.currentMarkerSizeMM()) source=`printed square ${this.currentMarkerSizeMM()} mm`;
         const span=this.referenceSpanWarning();
+        // face_mm: the face the scale was moved to (− below the ruler), for the job list.
         return { calibrated:s>0, mm_per_px:s, unit:unit.label,
-                 perspective:this._perspectiveActive(), source,
+                 perspective:this._perspectiveActive(), source, face_mm:this.featureHeightMM()||0,
                  confidence:(this.data&&this.data.calibration_confidence)||null,
                  referenceSpanRatio: span ? Math.round(span.ratio*10)/10 : null,
                  referenceSpanLevel: span ? span.level : null };
@@ -1521,6 +1559,35 @@
         if(this.isCalibrated()){ const u=Units.get(this.opts.units); return `${u.fromMM(mm).toFixed(this._lenDp(u))} ${u.label}`; }
         return `${Math.round(pxDist)} px`;
       }
+      // An outline's length and width in mm: the smallest box round it at any turn (the
+      // part's own axes, whatever its tilt in the photo), through the homography if there is
+      // one. [long, short], or null.
+      _outlineLW(mctx, pts){
+        if(!Array.isArray(pts) || pts.length<3) return null;
+        const q=pts.map(p=>{ const m=Measure.project(mctx, p[0], p[1]); return m || [p[0]*mctx.mmPerPx, p[1]*mctx.mmPerPx]; });
+        let best=null;
+        const n=q.length, step=Math.max(1, Math.floor(n/400));
+        for(let i=0;i<n;i+=step){
+          const a=q[i], b=q[(i+step)%n], dx=b[0]-a[0], dy=b[1]-a[1], L=Math.hypot(dx, dy);
+          if(!(L>1e-9)) continue;
+          const ux=dx/L, uy=dy/L;
+          let u0=Infinity,u1=-Infinity,v0=Infinity,v1=-Infinity;
+          for(const p of q){ const u=p[0]*ux+p[1]*uy, v=-p[0]*uy+p[1]*ux; if(u<u0)u0=u; if(u>u1)u1=u; if(v<v0)v0=v; if(v>v1)v1=v; }
+          const area=(u1-u0)*(v1-v0);
+          if(!best || area<best[0]) best=[area, u1-u0, v1-v0];
+        }
+        return best ? [Math.max(best[1], best[2]), Math.min(best[1], best[2])] : null;
+      }
+      // "817.8 × 321.1 mm", with the ± of the long side when ± is shown.
+      _fmtLW(mctx, pts){
+        const lw=this._outlineLW(mctx, pts);
+        if(!lw) return '⬡ outline';
+        const u=Units.get(this.opts.units), dp=this._lenDp(u);
+        const s=this.getScale ? this.getScale() : 0;
+        let pm='';
+        try{ if(this.showPm() && s>0) pm=this._fmtPm(this.lengthPm(lw[0]/s, lw[0])); }catch(e){ pm=''; }
+        return `${u.fromMM(lw[0]).toFixed(dp)}${pm} × ${u.fromMM(lw[1]).toFixed(dp)} ${u.label}`;
+      }
       _fmtArea(mm2, pxArea){
         if(this.isCalibrated()){ const u=Units.get(this.opts.units); return `${u.areaFromMM2(mm2).toFixed(this._areaDp(u))} ${u.areaLabel}`; }
         return `${Math.round(pxArea)} px²`;
@@ -1578,8 +1645,8 @@
 
       // Commit the in-progress path/outline. An open path needs >=2 points; a closed
       // outline needs >=3 and stores a `closed` flag (→ a closed, extrudable DXF profile).
-      finishPolyline(){
-        const m=this.opts.mode, closed=(m==='outline');
+      finishPolyline(close){
+        const m=this.opts.mode, closed=(m==='outline') || close===true;
         if((m==='polyline' || m==='outline') && this.selectedPoints.length>=(closed?3:2)){
           const mm=this.getScale() || (this.data?.mm_per_px ?? 0);
           this._pushHistory();
@@ -1628,7 +1695,8 @@
           'font:600 13px Segoe UI,system-ui,sans-serif;box-shadow:0 8px 28px rgba(0,0,0,.5);max-width:90vw;text-align:center;'+
           // It can sit over the photo: taps go through it to the photo, except on its buttons.
           'pointer-events:none;';
-        const text=document.createElement('span'); text.textContent=msg; el.appendChild(text);
+        // pre-line: a two-line message (Square up's result, then its next step) keeps its break.
+        const text=document.createElement('span'); text.textContent=msg; text.style.whiteSpace='pre-line'; el.appendChild(text);
         let timer=null;
         // Optional action button ({label, fn}): a message that says "now do X" should let
         // you do X from where you are reading it, not send you hunting through menus.
@@ -1986,8 +2054,13 @@
         // the outline (a bright steel rule on a dark cover was traced round).
         const line=this._scaleLine;
         const ruler=(line && Array.isArray(line.a) && Array.isArray(line.b)) ? [sent(line.a), sent(line.b)] : null;
+        // The scale, in the sent image's px: the server keeps holes down to 2.5 mm across. Its
+        // old rule (0.4% of the part's area) dropped every 6.5 mm hole on a rubbing.
+        const mmNow=this.getScale ? this.getScale() : 0;
+        const mmSent=(mmNow>0 && sentScale>0) ? mmNow/sentScale : null;
         return { sentScale:sentScale, body:{ image:durl, seed:seedSent, exclude:exclude, simplify:simplify, roi:roiSent,
-                                             fg:(this._fgTaps||[]).map(sent), bg:(this._bgTaps||[]).map(sent), ruler:ruler } };
+                                             fg:(this._fgTaps||[]).map(sent), bg:(this._bgTaps||[]).map(sent), ruler:ruler,
+                                             mm_per_px:mmSent } };
       }
 
       // isRetrace: replace what the last auto-trace added (Detail slider, Not the part, or a
@@ -2095,7 +2168,14 @@
               // the user would not guess: an Area box round the part makes everything outside it
               // "not the part", and the shadowed end comes back (see auto_outline._segment).
               const boxed = !!self._lastAutoRoi;
-              const rulerNote = j.ruler_filled ? ' (the ruler lying on it counted as part of it)' : '';
+              let rulerNote = j.ruler_filled ? ' (the ruler lying on it counted as part of it)' : '';
+              // The ruler is the scale, never a hole (the server drops a traced hole on it).
+              if(j.ruler_holes_removed) rulerNote += ' (your ruler was not counted as a hole)';
+              // Holes the tracer saw but left out are said, with the way to add them.
+              if(j.holes_ignored>0) rulerNote += '. '+j.holes_ignored+' small hole'+(j.holes_ignored>1?'s':'')+' ignored — add '+(j.holes_ignored>1?'them':'it')+' with ◯ Circle';
+              // Round holes the tracer could see but not cut out (the photo shows the part's own
+              // colour through them): said, with the tool that adds them.
+              if(j.holes_missed>0) rulerNote += '. '+j.holes_missed+' small hole'+(j.holes_missed>1?'s':'')+' not traced: add '+(j.holes_missed>1?'them':'it')+' with ◯ Circle';
               const boxIt={ label:'▭ Draw a box', fn:function(){ self.armBoxTrace(); } };
               const notPart={ label:'✖ Not the part', fn:function(){ self.armBackgroundTap(); } };
               if(traceHint){
@@ -2400,11 +2480,16 @@
         // take a second or two) must not be overwritten by a result built from the old one.
         const sent={ line:line, mm:this.opts.manualMmPerPx, H:this.opts.manualHomography };
         const unchanged=()=>self._scaleLine===sent.line && self.opts.manualMmPerPx===sent.mm && self.opts.manualHomography===sent.H;
+        // The face the outline is on, whichever came first: a height set on the line scale, on
+        // an earlier Square up (switching reference), or none. The server squares up at that
+        // face, so the order of the two corrections does not matter.
+        const hWant=this.featureHeightMM();
+        const lineBase=line.mm/Math.max(1e-9, Math.hypot(line.b[0]-line.a[0], line.b[1]-line.a[1]));
         return fetch(this._apiUrl('api/square_up'), { method:'POST', headers:{'Content-Type':'application/json'},
             body:JSON.stringify({ outline:a ? a.pts : null, ruler:[line.a, line.b], ruler_mm:line.mm, image_w:W, image_h:H, focal_px:focal,
-                                  ruler_image:rulerImage, ruler_box:rulerBox, reference:reference||'auto', gravity:gravity }) })
+                                  ruler_image:rulerImage, ruler_box:rulerBox, reference:reference||'auto', gravity:gravity, height_mm:hWant }) })
           .then(r=>r.json())
-          .then(function(j){
+          .then(async function(j){
             // Redraw the scale line down the ruler's middle: what finds its edges. `before`
             // puts the plain line scale back first, when a result was applied.
             const redraw=function(before){
@@ -2416,33 +2501,52 @@
             };
             if(!j || !j.ok){
               toast.dismiss();
-              self._toast((j && j.error) || 'Could not square up this photo.',
+              // The server's plain words are in `reason`; `error` is a code ('bad_height').
+              self._toast((j && (j.reason || j.error)) || 'Could not square up this photo.',
                 (j && j.ruler_reason && reference!=='part' && reference!=='phone') ? { autoMs:9000, actions:[redraw(null)] } : { autoMs:5000 });
               return false;
             }
             if(!unchanged()){ toast.update('The scale changed while squaring up — press Square up again to use the new one.', 'err'); setTimeout(toast.dismiss, 5000); return false; }
             const prev={ mm:self.opts.manualMmPerPx, H:self.opts.manualHomography, ref:self._manualRef, ext:self._refExtentPx };
+            // This result's own id, kept on the scale across face-height changes (which replace
+            // the matrix), so its Undo and switch buttons still work after one.
+            const sqId='sq'+Date.now().toString(36)+Math.random().toString(36).slice(2, 8);
             // Undo and the switch button act only while this result is still the scale: once
             // another scale is set, "undo" would put back a scale from before that one.
             const stillMine=function(){
-              if(self.opts.manualHomography===j.H) return true;
+              if(self.opts.manualHomography && self._manualRef && self._manualRef.sq_id===sqId) return true;
               self._toast('The scale has been set again since — this Square up can no longer be undone from here.', {autoMs:3500});
               return false;
             };
             const undo=function(){
               if(!stillMine()) return;
+              const hNow=self.featureHeightMM();
               if(prev.H) self.setManualRectScale(prev.H, prev.mm, prev.ref, prev.ext);
               else { self.opts.manualHomography=null; self._manualRef=prev.ref; self.opts.manualMmPerPx=prev.mm; self._rescaleAnnotations(); self.requestDraw(); }
+              // The face height is the user's, not Square up's: back on the line scale it is
+              // kept there (uniform, the line path is synchronous). A paper rectangle has no
+              // camera geometry to carry it, so say it went.
+              if(!hNow || self.featureHeightMM()===hNow) return;
+              if(!self.opts.manualHomography) self.setFeatureHeight(hNow);
+              else self._toast('Undone. A paper rectangle measures on its own face only, so the '+Math.abs(hNow)+' mm face height is off.', {autoMs:6000});
             };
             if(self._manualRef && self._manualRef.kind==='squared' && self._squarePrev) Object.assign(prev, self._squarePrev);   // switching: undo goes all the way back
-            // The server's H is the ruler's plane: a plane offset on the line scale does not
-            // carry over. Square up from the line's own scale and say so; Undo puts the
-            // offset back with the mm/px it lives in.
-            const plane=self._lineScalePlane(), dropped=plane ? plane.h : 0;
-            self.setManualRectScale(j.H, dropped ? plane.base : self.opts.manualMmPerPx, { kind:'squared', tilt_deg:j.tilt_deg, reference:j.reference,
-                                     focal_source:j.focal_source, sides:j.sides, ruler_edges:j.ruler_edges, surface:j.surface||null }, self._refExtentPx);
+            // The server squared up at the face (height_mm) and says how far the camera was from
+            // the ruler's plane (plane_distance_mm), which later height changes need. The
+            // scale's mm/px moves with it: the line's own scale times (D-h)/D. An older server
+            // sends neither: its H is the ruler's plane, and the height is moved after.
+            const D=Number(j.plane_distance_mm), hasD=D>0 && isFinite(D);
+            const applied=hasD ? (Number(j.applied_height_mm)||0) : 0;
+            self.setManualRectScale(j.H, hasD ? lineBase*(D-applied)/D : lineBase, { kind:'squared', tilt_deg:j.tilt_deg, reference:j.reference,
+                                     focal_source:j.focal_source, sides:j.sides, ruler_edges:j.ruler_edges, surface:j.surface||null,
+                                     plane_mm:applied, plane_distance_mm:hasD ? D : null, sq_id:sqId }, self._refExtentPx);
             self._squarePrev=prev;
+            let moved=null;
+            if(!hasD && hWant) moved=await self.setFeatureHeight(hWant, { quiet:true });
             toast.dismiss();
+            // A newer scale set while the height was moved: this result is not the scale now.
+            if(!(self._manualRef && self._manualRef.sq_id===sqId)) return true;
+            const hFace=Number(self._manualRef.plane_mm)||0, DFace=Number(self._manualRef.plane_distance_mm);
             const tilt=r1(j.tilt_deg)+'°';
             let msg, noRuler=null;
             if(j.reference==='ruler' && j.partial){
@@ -2455,18 +2559,17 @@
               if(p && p.width_mm) msg+=' The part reads '+len(p.width_mm[0])+' and '+len(p.width_mm[1])+' wide at its two ends (not checked against the ruler).';
               msg+=' For a full check, redraw the scale line down the ruler\'s middle, between two numbered marks far apart.';
             } else if(j.reference==='ruler'){
-              msg='Squared up from the ruler\'s edges: the camera was tilted '+tilt+'.';
-              const rw=j.ruler_check && j.ruler_check.width_mm;
-              if(rw) msg+=' The ruler reads '+len((rw[0]+rw[1])/2)+' wide — if yours is, the correction is right.';
+              // Two short lines: the size it now reads and the tilt it took out. The old toast
+              // ran to ~100 words and shouted "NOT parallel" over a 1.6 mm taper.
+              let lw='';
+              try{ if(a && a.type==='polyline' && a.closed) lw=': '+self._fmtLW(self._measureCtx(a), a.pts); }catch(e){ lw=''; }
+              msg='Squared up from the ruler'+lw+'. Tilt '+tilt+' removed.';
               const p=j.part;
               if(p && p.width_mm){
                 // A ruler is short next to the part: the taper is good to about ± 2 standard
                 // errors (taper_sigma_mm), so only a taper well beyond that is called one.
                 const d=Math.abs(p.width_mm[1]-p.width_mm[0]), pm=2*(p.taper_sigma_mm||0);
-                msg+= d>Math.max(1, pm)
-                  ? ' The part\'s long sides are NOT parallel: '+len(p.width_mm[0])+' wide at one end, '+len(p.width_mm[1])+' at the other ('+len(d)+(pm?' ± '+len(pm):'')+
-                    ') — it tapers, or its side walls show at one end. The outline keeps that taper.'
-                  : ' The part\'s long sides agree with the ruler: parallel to within '+len(Math.max(d, pm))+'.';
+                if(d>Math.max(1, pm)) msg+=' The sides taper '+len(d)+' end to end (kept in the outline).';
               }
             } else if(j.reference==='phone'){
               // From the phone's own tilt: the face is taken as lying level (a Top view) or as
@@ -2494,7 +2597,12 @@
                   ' (camera tilted '+tilt+' along it). To use the ruler, redraw the scale line down the ruler\'s middle, between two numbered marks far apart.';
               }
             }
-            if(dropped) msg+=' Your '+dropped+' mm plane offset is off: a squared-up photo measures in the ruler\'s plane (Undo brings it back).';
+            if(hFace && DFace>0){
+              const pct=100*((DFace-hFace)/DFace-1);
+              msg+=' Kept your face '+Math.abs(hFace)+' mm '+(hFace<0 ? 'below' : 'above')+' the ruler: sizes there read '+(pct>=0 ? '+' : '')+pct.toFixed(1)+
+                   '% against the ruler\'s face'+(j.focal_source==='exif' ? '' : ', estimated (no lens data)')+'.';
+            } else if(j.height_reason) msg+=' '+j.height_reason;
+            else if(moved===false && hWant) msg+=' Your '+Math.abs(hWant)+' mm face height could not be kept'+(self._planeReason ? ': '+self._planeReason : '.');
             // A photo with no lens data (chat apps strip it) got a typical phone lens instead.
             if(j.focal_source==='assumed' && j.tilt_deg>1) msg+=' Tip: this file has no camera data, so a typical phone lens was assumed — the phone\'s original photo is more exact.';
             const actions=[];
@@ -2506,6 +2614,12 @@
             if(noRuler) actions.push({ label:'Use the ruler', disabled:true, title:why,
                                        fn:function(){ self._toast(why+'. Redraw the scale line down the ruler\'s middle, between two numbered marks far apart.', {autoMs:6000}); } });
             actions.push({ label:'Undo', fn:undo });
+            // The next step for a cover traced from above: its bottom edge is lower than the
+            // ruler on the deck, and nothing led there.
+            if(!hFace && j.reference==='ruler' && !j.partial && self.openFaceHeight){
+              msg+='\nIs the face you traced lower than the ruler?';
+              actions.unshift({ label:'Set height →', fn:function(){ self.openFaceHeight(); } });
+            }
             self._toast(msg, { autoMs:noRuler ? 20000 : 16000, actions:actions });
             // The toast's buttons know nothing of "disabled": grey that one out in place, with
             // the reason on hover, rather than hide it — it says the ruler was looked for.
@@ -2585,7 +2699,8 @@
         // no marker is detected, so it must be comfortable on a phone).
         const inp=document.createElement('input'); inp.type='number'; inp.step='0.01'; inp.min='0'; inp.inputMode='decimal'; inp.placeholder='e.g. 25.4';
         inp.setAttribute('enterkeyhint','done');
-        inp.style.cssText='flex:1 1 96px;min-width:96px;min-height:44px;padding:8px 10px;background:#181818;border:1px solid #2a2a2a;border-radius:8px;color:#eee;font:16px Segoe UI,system-ui,sans-serif;';
+        // max-width: on a 1366 px desktop the row's flex let it run ~1000 px wide for a 5-digit number.
+        inp.style.cssText='flex:1 1 96px;min-width:96px;max-width:12em;min-height:44px;padding:8px 10px;background:#181818;border:1px solid #2a2a2a;border-radius:8px;color:#eee;font:16px Segoe UI,system-ui,sans-serif;';
         const us=document.createElement('span'); us.textContent=unit.label;
         const ok=document.createElement('button'); ok.type='button'; ok.textContent='Set'; ok.style.cssText='min-height:44px;padding:8px 18px;background:#00d4ff;color:#000;border:none;border-radius:8px;font-weight:600;font-size:15px;cursor:pointer;';
         const cancel=document.createElement('button'); cancel.type='button'; cancel.textContent='✕'; cancel.setAttribute('aria-label','Cancel'); cancel.style.cssText='min-height:44px;min-width:44px;padding:8px 12px;background:#181818;color:#eee;border:1px solid #2a2a2a;border-radius:8px;font-size:15px;cursor:pointer;';
@@ -2761,12 +2876,43 @@
       // --- Measuring off the card's plane -------------------------------------------------
       // Height in mm of the face being measured ABOVE the card (a part's top face is
       // positive; a recess is negative). 0 means measure in the card's own plane.
-      // Under a line scale the offset is read back from the scale itself (_lineScalePlane).
-      featureHeightMM(){ const p = this._lineScalePlane(); return p ? p.h : (this._featureHeightMM || 0); }
+      // Under a line scale the offset is read back from the scale itself (_lineScalePlane);
+      // under a squared-up scale it is stored with it (_manualRef.plane_mm), in mm, so a save,
+      // a downscaled reopen and an autosave all read it back unchanged.
+      featureHeightMM(){
+        if(this.opts.manualHomography && this._manualRef && this._manualRef.kind==='squared') return Number(this._manualRef.plane_mm)||0;
+        const p = this._lineScalePlane(); return p ? p.h : (this._featureHeightMM || 0);
+      }
 
       // How wrong an UNCORRECTED measurement of a face `h` mm off the card's plane would be,
       // as a percentage, or null when the working distance is unknown. Taken from the
       // server's camera block so this readout and the correction cannot disagree.
+      // The walkthrough's Apply −45 toast said "sizes +4.2%" while this line said "reads
+      // about −35% small", from the marker distance of a photo with no marker. Under a ruler
+      // (a line or squared up) the number now comes from the same plane distance the
+      // correction itself used, as the change in size the correction makes, so the two agree;
+      // with no distance known there is no number at all.
+      parallaxInfo(h){
+        if(!h) return null;
+        if(this.opts.manualHomography){
+          const ref = this._manualRef;
+          if(!(ref && ref.kind==='squared')) return null;          // a paper rectangle: no camera geometry
+          const D = Number(ref.plane_distance_mm);
+          if(!(D > 0) || Math.abs(h) >= D / 3) return null;
+          return { pct: -100 * h / D, est: ref.focal_source!=='exif', ref: 'ruler' };
+        }
+        if(this.opts.manualMmPerPx > 0){
+          const pl = this._lineScalePlane();
+          if(!pl || !(pl.Z > 0) || Math.abs(h) >= pl.Z / 3) return null;
+          return { pct: -100 * h / pl.Z, est: !pl.exif, ref: 'ruler' };
+        }
+        // A marker distance means something only when the marker IS the scale.
+        if(!this.isCalibrated() || (this.data && this.data.calibration_usable===false && !this._markerConfirmed)) return null;
+        const pct = this.parallaxPctFor(h);
+        if(pct == null) return null;
+        const cam = (this.data && this.data.camera) || {};
+        return { pct: -100 * h / cam.distance_mm, est: cam.focal_source!=='exif', ref: 'printed marker' };
+      }
       parallaxPctFor(h){
         const cam = this.data && this.data.camera;
         if(!cam || !cam.distance_mm || !h) return null;
@@ -2782,13 +2928,12 @@
 
       // A plain sentence for the customer, or null when there is nothing worth saying.
       parallaxAdvice(h){
-        const pct = this.parallaxPctFor(h);
-        if(pct == null || Math.abs(pct) < 0.5) return null;
-        const cam = this.data.camera || {};
-        const hedge = cam.focal_source === 'exif' ? '' : ' (estimated \u2014 this photo carries no lens data)';
-        return 'A face ' + h + ' mm off the card reads about ' + pct.toFixed(0) + '% ' +
-               (pct > 0 ? 'large' : 'small') + hedge +
-               '. Resting the card on that face and re-shooting is exact; correcting here is an estimate.';
+        const p = this.parallaxInfo(h);
+        if(!p || Math.abs(p.pct) < 0.5) return null;
+        const hedge = p.est ? ', estimated (no lens data)' : '';
+        return 'A face ' + Math.abs(h) + ' mm ' + (h < 0 ? 'below' : 'above') + ' the ' + p.ref + ': sizes ' +
+               (p.pct >= 0 ? '+' : '') + p.pct.toFixed(1) + '%' + hedge +
+               '. Laying the ' + p.ref + ' on that face and re-shooting is exact; correcting here is an estimate.';
       }
 
       // A line scale's plane offset, read back from the scale rather than stored beside it.
@@ -2818,11 +2963,19 @@
 
       // Ask the server for the homography of the plane `h` mm above the card, and measure
       // there instead. Resolves true when the correction is active.
-      async setFeatureHeight(h){
+      // opts.quiet: no toast (Square up reports the result in its own message).
+      // _planeReason: why the last call could not move the scale, in words for the UI, or null.
+      async setFeatureHeight(h, opts){
         const mm = Number(h) || 0;
-        // A manual paper rectangle (or a Square up) carries no camera geometry to lift.
+        this._planeReason = null;
         if(this.opts.manualHomography){
-          this._featureHeightMM = 0; this._planeH = null; this.updateKPI(); this.requestDraw(); return !mm;
+          if(this._manualRef && this._manualRef.kind==='squared') return this._setSquaredFaceHeight(mm, opts || {});
+          // A paper rectangle carries no camera geometry to lift: its four corners fix its own
+          // face and nothing else.
+          this._featureHeightMM = 0; this._planeH = null;
+          if(mm) this._planeReason = 'A paper rectangle sets the scale on its own face only — lay it on the face you\'re measuring and re-shoot, '+
+                                     'or set the scale with a ruler line (and Square up).';
+          this.updateKPI(); this.requestDraw(); return !mm;
         }
         // A line scale holds in the ruler's plane only. A plane d mm farther from the camera
         // is seen at Z+d instead of Z, so each px there spans (Z+d)/Z as many mm, with
@@ -2838,8 +2991,19 @@
           const done = () => { this._planeH = null; this._rescaleAnnotations(); this.updateKPI(); this.requestDraw(); };
           this._featureHeightMM = 0;   // the offset lives in the mm/px; featureHeightMM() reads it back
           if(!mm){ this.opts.manualMmPerPx = base; this._lineScaleBase = null; done(); return true; }
-          // Past a third of the way to the lens the estimate means nothing.
-          if(!(Z > 0) || Math.abs(mm) >= Z / 3){ this.opts.manualMmPerPx = base; this._lineScaleBase = null; done(); return false; }
+          // Past a third of the way to the lens the estimate means nothing. Over 500 mm is
+          // refused too, as Square up's server does (bad_height): a 600 mm face set here was
+          // then refused by the next Square up.
+          if(Math.abs(mm) > 500){
+            this.opts.manualMmPerPx = base; this._lineScaleBase = null; done();
+            this._planeReason = 'The face height must be a number of millimetres between −500 and 500.';
+            return false;
+          }
+          if(!(Z > 0) || Math.abs(mm) >= Z / 3){
+            this.opts.manualMmPerPx = base; this._lineScaleBase = null; done();
+            if(Z > 0) this._planeReason = this._tooFarReason(mm, Z);
+            return false;
+          }
           const factor = (Z - mm) / Z, pct = 100 * (factor - 1);
           this.opts.manualMmPerPx = base * factor;
           this._lineScaleBase = { mm:base, scaled:this.opts.manualMmPerPx };
@@ -2881,6 +3045,67 @@
           return false;
         }
       }
+      _tooFarReason(h, D){
+        return 'A face '+Math.abs(h)+' mm '+(h<0 ? 'below' : 'above')+' the ruler is more than a third of the way to the camera (about '+
+               Math.round(D)+' mm away), so it can\'t be corrected — lay the ruler on that face and re-shoot.';
+      }
+      // A squared-up scale's mm/px (for circles, the KPI and the fallback path) at the face h1:
+      // the ruler line's own scale moved by (D-h1)/D. A save from before the line's ends were
+      // kept moves the current one from the face at h0 instead.
+      _squaredMmPerPx(D, h1, h0){
+        const L=this._scaleLine;
+        const px=(L && Array.isArray(L.a) && Array.isArray(L.b)) ? Math.hypot(L.b[0]-L.a[0], L.b[1]-L.a[1]) : 0;
+        if(px>0 && L.mm>0) return L.mm/px*(D-h1)/D;
+        const cur=this.opts.manualMmPerPx;
+        return cur>0 ? cur*(D-h1)/(D-(h0||0)) : cur;
+      }
+      // Move a squared-up scale to a face parallel to the ruler, h mm above it (below: < 0).
+      // Square up is exact on the ruler's plane, D mm from the camera; the face is that plane
+      // scaled by (D-h)/D, which the server applies (/api/plane, px_to_mm). On the customer's
+      // step-pad cover the ruler lay on the top and the outline was the bottom edge, 45 mm
+      // lower: squared up, it still read 4-5 % small until moved there. From the face in force
+      // (plane_mm) to the new one, so applying twice does not compound, 0 is the ruler's face
+      // again, and squaring up first or setting the height first give the same scale.
+      async _setSquaredFaceHeight(mm, opts){
+        const ref=this._manualRef, H0=this.opts.manualHomography, sqId=ref.sq_id;
+        const h0=Number(ref.plane_mm)||0, D0=Number(ref.plane_distance_mm), knownD=D0>0 && isFinite(D0);
+        const say=(msg, ms)=>{ if(!opts.quiet) this._toast(msg, { autoMs:ms||9000 }); };
+        if(knownD && Math.abs(mm) >= D0/3){ this._planeReason=this._tooFarReason(mm, D0); say(this._planeReason); return false; }
+        const cam=(this.data && this.data.camera) || {}, exif=cam.focal_source==='exif' && cam.focal_px>0;
+        const W=(this.img && (this.img.naturalWidth || this.img.width)) || 0, H=(this.img && (this.img.naturalHeight || this.img.height)) || 0;
+        // A reply for a scale that has since changed (a new line, Undo, another Square up)
+        // must not land on the newer one.
+        const stale=()=>this.opts.manualHomography!==H0 || this._manualRef!==ref;
+        let r, j;
+        try{
+          r = await fetch(this._apiUrl('api/plane'), { method:'POST', headers:{'Content-Type':'application/json'},
+            body: JSON.stringify({ homography:H0, homography_maps:'px_to_mm', plane_distance_mm:knownD ? D0 : null,
+                                   from_height_mm:h0, height_mm:mm, focal_px:exif ? cam.focal_px : null,
+                                   image_size:{ width:W, height:H } }) });
+          j = await r.json();
+        }catch(e){
+          if(stale()) return false;
+          this._planeReason='Moving the scale to another face needs the server — try again.';
+          say(this._planeReason, 5000); return false;
+        }
+        if(stale() || !this._manualRef || this._manualRef.sq_id!==sqId) return false;
+        const D=Number(j && j.plane_distance_mm), h1=Number(j && j.applied_height_mm)||0;
+        if(!r.ok || !j || !j.ok || !Array.isArray(j.homography) || !(D>0)){
+          this._planeReason=(j && j.reason) || 'Could not move the scale to that face.';
+          say(this._planeReason, 7000); return false;
+        }
+        this.opts.manualHomography=j.homography;
+        this.opts.manualMmPerPx=this._squaredMmPerPx(D, h1, h0);
+        this._manualRef=Object.assign({}, ref, { plane_mm:h1, plane_distance_mm:D });
+        this._planeH=null; this._featureHeightMM=0;
+        this._rescaleAnnotations(); this.updateKPI(); this.requestDraw();
+        const pct=100*((D-h1)/D-1), est=ref.focal_source==='exif' ? '' : ', estimated (no lens data)';
+        if(h1) say('Scale moved to a face '+Math.abs(h1)+' mm '+(h1<0 ? 'below' : 'above')+' the ruler: sizes '+(pct>=0 ? '+' : '')+pct.toFixed(1)+
+                   '%, tilt still corrected (squared up)'+est+'. Laying the ruler on that face and re-shooting is exact. Set 0 to go back.');
+        else say('Scale back on the ruler\'s face — tilt still corrected (squared up).', 5000);
+        return true;
+      }
+
       // Whether the perspective homography should rectify measurements right now. A manual
       // paper rectangle carries its own homography (use it); a manual LINE scale is uniform
       // by nature so it disables the auto homography; otherwise the auto homography applies.
@@ -3228,23 +3453,31 @@
           const src = this.opts.manualHomography
                         ? (this._manualRef && this._manualRef.kind==='squared' ? `squared up ${this._manualRef.tilt_deg}°`
                            : this._manualRef ? `paper ${Math.round(this._manualRef.w)}×${Math.round(this._manualRef.h)} mm` : 'paper')
-                        : (this.opts.manualMmPerPx ? 'manual line' : `${this.currentMarkerSizeMM()??'—'} mm sq`);
-          const unitPerPx=unit.fromMM(s);
-          specs.push({text: narrow ? `${unitPerPx.toPrecision(3)} ${unit.label}/px`
-                                    : `Scale ${unitPerPx.toFixed(6)} ${unit.label}/px`});
+                        : (this.opts.manualMmPerPx ? 'ruler' : `${this.currentMarkerSizeMM()??'—'} mm sq`);
+          // "Scale 0.625000 mm/px" and "ref manual line" were the code's words. Where the
+          // scale comes from is what the user can check; the mm per pixel is in Settings.
+          const SRC = { line:'Scale from your ruler', squared:'Scale from your ruler, squared up', rect:'Scale from your rectangle',
+                        marker:'Scale from the printed marker' };
+          const bs = this.scaleBasis();
+          specs.push({text: (bs && SRC[bs.source]) || 'Scale set', title: `${unit.fromMM(s).toPrecision(4)} ${unit.label} per pixel (${src})`});
           // WHICH PLANE we are measuring in changes every number on screen, so it is never
           // hidden — not even on a narrow phone. Silence here would mean a raised face and
           // the card's own plane looked identical while reading several percent apart.
-          const fh = this.featureHeightMM();
-          if(fh) specs.push({text:`⬆ measuring ${fh} mm above the card`, cls:'cal-chip--lead'});
+          // Below as well as above: on the step-pad cover the outline is 45 mm BELOW the ruler.
+          const fh = this.featureHeightMM(), refWord = this.opts.manualMmPerPx>0 ? 'ruler' : 'printed marker';
+          if(fh) specs.push({text: fh<0 ? `⬇ face ${-fh} mm below the ${refWord}` : `⬆ face ${fh} mm above the ${refWord}`, cls:'cal-chip--lead'});
           // A scale from a single drawn line (a ruler, a card edge) is UNIFORM: it is right
           // along the line, at the line's distance, and degrades everywhere else. Measured on
           // synthetic renders at 40 deg of tilt, a true 300 mm length read 232 mm measured
           // across the line and 150 mm further down the part. The absence of the
           // "perspective-corrected" chip was the only hint, and that chip is hidden on a
           // phone anyway — so say it outright, at every width.
-          if(this.opts.manualMmPerPx && !this.opts.manualHomography)
-            specs.push({text:'↔ uniform scale — not tilt-corrected', cls:'cal-chip--warn'});
+          // Only where tilt matters: a Top photo (or one not yet given a role). On a square-on
+          // Side photo the amber chip warned about nothing.
+          const roles = (window.CalibJob && window.CalibJob.currentRoles) ? window.CalibJob.currentRoles() : [];
+          const notTop = roles.length && roles.indexOf('top') < 0;
+          if(this.opts.manualMmPerPx && !this.opts.manualHomography && !notTop)
+            specs.push({text:'↔ not tilt-corrected — ⊞ Square up if shot at an angle', cls:'cal-chip--warn'});
           // Measuring far outside the reference is a correctness problem, not a nicety, so
           // it shows at every width — a 40 mm card on a 1.5 m part reads plausibly and is
           // meaningless, and nothing else on screen would hint at that.
@@ -3254,12 +3487,8 @@
           // Remembered-size flag shows on EVERY width (including phones) — a stale value
           // silently rescaling an unrelated photo is a correctness footgun, so never hide it.
           if(remembered) specs.push({text:`⚠️ saved ${this.currentMarkerSizeMM()} mm sq — tap 📐 to verify`, cls:'cal-chip--warn'});
-          if(!narrow) specs.push({text:`ref ${src}`});
-          // A manual LINE scale is a single uniform mm/px with NO perspective correction,
-          // so a tilted photo measures short — surface the flat-on nudge for that path
-          // ONLY. A paper-rectangle scale (manualHomography) rectifies tilt, so it doesn't
-          // need the warning and instead earns the ⟂ perspective-corrected chip below.
-          if(this.opts.manualMmPerPx && !this.opts.manualHomography) specs.push({text:'📐 Manual scale — shoot flat-on for accuracy', cls:'cal-chip--muted'});
+          // ("ref manual line" and "📐 Manual scale — shoot flat-on" said again, in the code's
+          // words, what the scale chip and the tilt chip above already say.)
           // Only linear measurements (lengths/areas/angles) are rectified for tilt;
           // circles stay on the uniform scale (see _selectedReadout).
           if(!narrow && this._perspectiveActive()) specs.push({text:'⟂ perspective-corrected', cls:'cal-chip--ok'});
@@ -3283,7 +3512,9 @@
                   b.onclick=()=>{ if(this._openScalePanel){ this._openScalePanel(); } else { this.setMode('setscale'); } }; }
             el.appendChild(b);
           }else{
-            const sp=document.createElement('span'); sp.className='cal-chip'+(x.cls?' '+x.cls:''); sp.textContent=x.text; el.appendChild(sp);
+            const sp=document.createElement('span'); sp.className='cal-chip'+(x.cls?' '+x.cls:''); sp.textContent=x.text;
+            if(x.title) sp.title=x.title;
+            el.appendChild(sp);
           }
         }
 
@@ -3322,7 +3553,8 @@
           homography: rect ? rect : ((!this.opts.manualMmPerPx && this.data?.homography) ? this.data.homography : null),
           homography_maps: rect ? 'px_to_mm' : ((!this.opts.manualMmPerPx && this.data?.homography) ? 'px_to_unit_square' : null),
           manual_reference: !this._manualRef ? null : (this._manualRef.kind==='squared'
-            ? { squared_up: true, tilt_deg:this._manualRef.tilt_deg, focal_source:this._manualRef.focal_source }
+            ? { squared_up: true, tilt_deg:this._manualRef.tilt_deg, focal_source:this._manualRef.focal_source,
+                plane_mm:Number(this._manualRef.plane_mm)||0, plane_distance_mm:this._manualRef.plane_distance_mm||null }
             : { width_mm:this._manualRef.w, height_mm:this._manualRef.h }),
           markers:this.data?.markers??[]
         }, this._exportStore(), this.opts.units);

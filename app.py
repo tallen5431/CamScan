@@ -267,7 +267,19 @@ def _part_req(d):
             "features": bool(d.get("features")),
             "depth_mm": d.get("depth_mm"), "wall_mm": d.get("wall_mm"), "open_side": d.get("open_side"),
             "known_mm": d.get("known_mm"), "axis_source": d.get("axis_source"), "ends": d.get("ends"),
-            "section": d.get("section"), "mirror": d.get("mirror"), "upside_down": d.get("upside_down")}
+            "section": d.get("section"), "mirror": d.get("mirror"), "upside_down": d.get("upside_down"),
+            **({"split": _split_log_req(d["split"])} if isinstance(d.get("split"), dict) else {})}
+
+
+def _split_log_req(s):
+    """The split request in the log: enough to tell what was asked, nothing large."""
+    cuts = s.get("cuts")
+    bed = s.get("bed_mm")
+    return {"enabled": s.get("enabled") is True, "auto": s.get("auto") is not False,
+            "n_cuts": len(cuts) if isinstance(cuts, list) else 0,
+            "joint": str(s.get("joint") or "auto")[:12],
+            "bed": bed if isinstance(bed, list) and len(bed) == 3 and all(
+                isinstance(x, (int, float)) for x in bed) else None}
 
 
 def _part_resp(b, r):
@@ -291,6 +303,15 @@ def _part_resp(b, r):
                                                  "holes_cut", "deskew", "bed_contact", "plate_down", "orientation",
                                                  "open_side", "measured_mm", "flattened_mm", "features_cut", "pins",
                                                  "shrink", "rounded") if k in info}
+        # Split: compact (ok, pieces, joint), never the piece list or the preview mesh.
+        for k in ("split", "split_plan"):
+            sv = info.get(k)
+            if isinstance(sv, dict):
+                out["info"][k] = {"ok": sv.get("ok", True), "error": (str(sv["error"])[:200] if sv.get("error") else None),
+                                  "n": sv.get("n") or sv.get("pieces_n") or (len(sv["pieces"]) if isinstance(
+                                      sv.get("pieces"), list) else None),
+                                  "joint": sv.get("joint") if isinstance(sv.get("joint"), str) else None,
+                                  "needed": sv.get("needed")}
     return out
 # Enforce max upload size
 server.config["MAX_CONTENT_LENGTH"] = MAX_CONTENT_BYTES
@@ -1144,7 +1165,9 @@ def _part_request(data):
     """The keyword arguments for part_builder.build_part from an /api/export/part body (every
     field but preview, format and align, which the endpoint reads itself), checked: raises
     ValueError (a 400) for anything malformed. Shared with the endpoints that build the same
-    part for another purpose (a fit check). See export_part for the body."""
+    part for another purpose (a fit check). See export_part for the body; besides it,
+    bed_chamfer_mm (0-1.5, over the fit profile's; 0 turns the STL's bed chamfer off), and
+    fit_profile may carry slip_mm / snug_mm / press_mm (pin holes) and bed_chamfer_mm."""
     import hole_features
     raw_views = data.get("views")
     if not isinstance(raw_views, dict):
@@ -1239,6 +1262,22 @@ def _part_request(data):
     axis_src = _obj(data.get("axis_source"), "axis_source")
     ends_in = _obj(data.get("ends"), "ends")
     sec_in = _obj(data.get("section"), "section")
+    # The bed chamfer for this download, over the profile's (0 turns it off): the STL only.
+    # Checked by hand, not with _num: a list or NaN gave the owner Python's own words
+    # ("float() argument must be ...", "not finite") in the dialog.
+    raw_ch = data.get("bed_chamfer_mm")
+    chamfer = None
+    lo_ch, hi_ch = hole_features.BED_CHAMFER_RANGE
+    if raw_ch is not None and raw_ch != "":
+        bad_ch = "bed_chamfer_mm must be a number of mm between {:g} and {:g}".format(lo_ch, hi_ch)
+        if isinstance(raw_ch, bool) or not isinstance(raw_ch, (int, float, str)):
+            raise ValueError(bad_ch)
+        try:
+            chamfer = float(raw_ch)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError(bad_ch)
+        if not (math.isfinite(chamfer) and lo_ch <= chamfer <= hi_ch):
+            raise ValueError(bad_ch)
     return {
         "views": views, "cavity": cavity,
         "depth_mm": _num(data.get("depth_mm")),
@@ -1255,6 +1294,7 @@ def _part_request(data):
         "open_side": "top" if data.get("open_side") == "top" else "below",
         "fit_profile": hole_features.normalize_fit_profile(data.get("fit_profile")),
         "features": bool(data.get("features")),
+        "bed_chamfer_mm": chamfer,
     }
 
 
@@ -1269,6 +1309,8 @@ def _features_header(info, limit=4000):
     for f in feats:
         item = {k: f.get(k) for k in ("role", "src", "i", "u", "v", "d_cut", "type", "size", "label",
                                       "boss", "moved_mm")}
+        if f.get("fit") is not None:          # a pin hole's slip / snug / press, as the preview says it
+            item["fit"] = f.get("fit")
         n = len(_json.dumps(item, ensure_ascii=True)) + 1
         if size + n > limit:
             break
@@ -1293,6 +1335,54 @@ def api_holes_table():
     from flask import jsonify
     import holes_table
     return jsonify(holes_table.api_table())
+
+
+def _split_request(data):
+    """The body's `split` (part_split.normalize): None when absent; raises ValueError (a 400)
+    for a malformed one. Kept apart from _part_request: build_part never sees it."""
+    import part_split
+    return part_split.normalize(data.get("split"))
+
+
+def _build_keeps_tris(build_part):
+    """Whether build_part can hand back the print triangles with a preview (keep_tris):
+    without it a split preview builds the part a second time for them."""
+    import inspect
+    try:
+        return "keep_tris" in inspect.signature(build_part).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _split_preview(res, info, sreq, req, build_part):
+    """A preview with `split`: info.split_plan always (the server's rule, so the dialog's
+    'needs N pieces' agrees with what a download cuts), and with Split on info.split and
+    preview.split. A split that cannot be made is info.split.ok = false; the part's own
+    preview is never lost to it (no 500 here)."""
+    import part_split
+
+    def tris():
+        if res.get("tris") is not None:
+            return res["tris"]
+        return build_part(preview=False, for_print=True, **req)["tris"]
+    try:
+        out = part_split.for_preview(res["preview"], info, sreq, tris, req.get("fit_profile"))
+    except part_split.SplitRefused as e:
+        info["split_plan"] = {"needed": None, "pieces_n": None, "ok": False, "error": str(e)}
+        if sreq["enabled"]:
+            info["split"] = {"ok": False, "error": str(e)}
+        return
+    except Exception as e:
+        print(f"[Part] split error: {e!r}")
+        if sreq["enabled"]:
+            info["split"] = {"ok": False, "error": "Splitting failed."}
+        return
+    if out["split_plan"] is not None:
+        info["split_plan"] = out["split_plan"]
+    if out["split"] is not None:
+        info["split"] = out["split"]
+    if out["preview"] is not None:
+        res["preview"]["split"] = out["preview"]
 
 
 @server.route("/api/export/part", methods=["POST"])
@@ -1333,6 +1423,15 @@ def export_part():
     want_mm, setter} so the dialog can offer the fix (JSON for a preview, the
     X-CamScan-Detail header for a download). A refused preview also carries `deskew` and
     `measured_mm` ({view: [w, h]} after squaring), the sizes its message quotes.
+
+    split: {enabled, auto, cuts: [{axis: x|y, at_mm}], joint: auto|splice|pins|none, pin: {kind,
+    d_mm, len_mm}, pins_per_cut, splice_len_mm, splice_t_mm, clearance_mm, seam_relief_mm,
+    bed_mm: [x, y, z] (required), bed_margin_mm, material} cuts the print-oriented part into
+    bed-sized pieces (part_split). Every preview with it gets info.split_plan (the server's
+    piece count); with enabled, info.split and preview.split (the pieces' mesh, faces tagged by
+    piece). format: zip (needs enabled) downloads part-pieces.zip: piece_NN.stl, splice_NN.stl,
+    pins.stl, ASSEMBLY.txt; a split that cannot be made is a 422 (X-CamScan-Detail carries
+    split.suggest_mm for a cut through a hole). STL/STEP/OBJ stay the whole part.
     """
     from flask import Response, jsonify
     try:
@@ -1347,6 +1446,12 @@ def export_part():
         return "No views provided", 400
     try:
         req = _part_request(data)
+    except (TypeError, ValueError, OverflowError) as e:
+        return f"Invalid input: {e}", 400
+    try:
+        # Split into bed-sized pieces (part_split): checked after the part's own fields, so a
+        # bad split is a 400 even when the views are fine.
+        sreq = _split_request(data)
     except (TypeError, ValueError, OverflowError) as e:
         return f"Invalid input: {e}", 400
     views, depth_mm, known_mm = req["views"], req["depth_mm"], req["known_mm"]
@@ -1371,12 +1476,21 @@ def export_part():
     # STL for the printer; STEP and OBJ for CAD, where the part has to be EDITED — see
     # cad_export: one face per flat face of the part instead of one per triangle.
     fmt = data.get("format") or "stl"
-    if not preview and fmt not in ("stl", "step", "obj"):
-        return "Format must be stl, step or obj", 400
+    if not preview and fmt not in ("stl", "step", "obj", "zip"):
+        return "Format must be stl, step, obj or zip", 400
+    split_on = bool(sreq and sreq["enabled"])
+    if not preview and fmt == "zip" and not split_on:
+        return "A ZIP of pieces needs Split turned on.", 400
+    if sreq:
+        # The cuts keep clear of every hole, plain traced ones included: only info.features
+        # lists them all.
+        req = dict(req, features=True)
     import json as _json
     try:
-        # The preview reports what the STL download would be, as it always has.
-        res = build_part(preview=preview, for_print=preview or fmt == "stl", **req)
+        # The preview reports what the STL download would be, as it always has. A split
+        # preview needs the print triangles too: kept by this build where build_part can.
+        keep = {"keep_tris": True} if (preview and split_on and _build_keeps_tris(build_part)) else {}
+        res = build_part(preview=preview, for_print=preview or fmt in ("stl", "zip"), **keep, **req)
     except PartError as e:
         detail = getattr(e, "detail", None)
         if preview:
@@ -1393,8 +1507,15 @@ def export_part():
 
     info = res["info"]
     if preview:
+        if sreq:
+            _split_preview(res, info, sreq, req, build_part)
         return jsonify(ok=True, preview=res["preview"], info=info)
 
+    if fmt == "zip":
+        return _split_zip(res, info, sreq, req)
+    if split_on:
+        info["note"] = ((info.get("note") or "") + " This {} is the whole part; the pieces come in the "
+                        "ZIP.".format(fmt.upper())).strip()
     fd, path = tempfile.mkstemp(suffix="." + fmt)
     os.close(fd)
     try:
@@ -1427,6 +1548,33 @@ def export_part():
         "X-CamScan-Info": _part_info_header(info)})
 
 
+def _split_zip(res, info, sreq, req):
+    """format zip: the part cut into bed-sized pieces (part_split), planned again from the
+    file itself. A split that cannot be made is a 422 with the reason, and the clear places
+    for a cut through a hole in X-CamScan-Detail."""
+    import json as _json
+    import part_split
+    from flask import Response
+    try:
+        payload, sinfo = part_split.for_zip(res["tris"], info, sreq, req.get("fit_profile"))
+    except part_split.SplitRefused as e:
+        det = {"split": {k: e.info[k] for k in ("suggest_mm", "pieces_n", "refused") if k in e.info}}
+        return Response(str(e), status=422, mimetype="text/plain",
+                        headers={"X-CamScan-Detail": _json.dumps(det, ensure_ascii=True)})
+    except Exception as e:
+        print(f"[Part] split error: {e!r}")
+        return Response("Splitting the part failed. Try other cuts, or turn Split off.", status=422,
+                        mimetype="text/plain")
+    info["split"] = sinfo
+    name = ("part-mirrored" if info.get("mirrored") else "part") + "-pieces.zip"
+    vol = sum(p.get("volume_mm3") or 0.0 for p in sinfo.get("pieces") or [])
+    return Response(payload, mimetype="application/zip", headers={
+        "Content-Disposition": f"attachment; filename={name}",
+        "X-CamScan-Kind": str(info.get("kind") or "solid"),
+        "X-CamScan-Volume-MM3": f"{vol:.1f}",
+        "X-CamScan-Info": _part_info_header(info)})
+
+
 HEADER_WARNINGS = 8           # warnings carried in X-CamScan-Info; the rest are counted
 HEADER_BUDGET = 6000          # characters: proxies with 4-8 KB header buffers pass it
 
@@ -1438,7 +1586,8 @@ def _part_info_header(info, budget=HEADER_BUDGET):
     preview JSON (/api/export/part with preview) keeps the full lists."""
     import json as _json
     base = {k: info[k] for k in ("kind", "size_mm", "fits", "warnings", "mirrored", "upside_down",
-                                 "plate_down", "orientation", "deskew", "note", "shrink") if k in info}
+                                 "plate_down", "orientation", "deskew", "note", "shrink",
+                                 "bed_chamfer_mm") if k in info}
     warns = list(base.get("warnings") or [])
     if len(warns) > HEADER_WARNINGS:
         base["warnings"] = warns[:HEADER_WARNINGS]
@@ -1447,6 +1596,9 @@ def _part_info_header(info, budget=HEADER_BUDGET):
         base["note"] = base["note"][:1500] + "..."
     if isinstance(base.get("fits"), list) and len(_json.dumps(base["fits"], ensure_ascii=True)) > 1500:
         base.pop("fits")
+    if isinstance(info.get("split"), dict) and isinstance(info["split"].get("pieces"), list):
+        import part_split
+        base["split"] = part_split.header_summary(info["split"])
     hdr = ""
     for limit in (4000, 2000, 800, 0):
         extra = _features_header(info, limit)
@@ -1455,6 +1607,11 @@ def _part_info_header(info, budget=HEADER_BUDGET):
         hdr = _json.dumps(dict(base, **extra), ensure_ascii=True)
         if len(hdr) <= budget:
             return hdr
+        # Over: the split's per-piece list goes first (ASSEMBLY.txt in the ZIP has it all).
+        if isinstance(base.get("split"), dict) and base["split"].pop("pieces", None) is not None:
+            hdr = _json.dumps(dict(base, **extra), ensure_ascii=True)
+            if len(hdr) <= budget:
+                return hdr
     # Still over (very long warnings): fewer of them, each cut short.
     base["warnings"] = [str(w)[:300] for w in (base.get("warnings") or [])[:3]]
     base["warnings_more"] = len(warns) - len(base["warnings"])
@@ -1473,7 +1630,8 @@ def _part_info_header(info, budget=HEADER_BUDGET):
                                         "delete": bool(d.get("delete"))})
 def api_fit_profiles():
     """GET -> {ok, active, profiles: {name: {printer, material, hole_comp_mm, slip_mm, snug_mm,
-    press_mm, shrink_xy_pct, shrink_z_pct, bed_mm: [x, y, z], updated}}}; 'Default' always exists.
+    press_mm, shrink_xy_pct, shrink_z_pct, bed_chamfer_mm, bed_mm: [x, y, z], updated}}};
+    'Default' always exists (bed_chamfer_mm 0.4; a profile saved before the field reads 0.4).
     POST {name, profile: {...} (fields left out keep their values), active: true|false,
     delete: true} -> the same. 400 {ok: false, error} for bad input; 422 past 20 profiles."""
     from flask import request, jsonify
@@ -1539,12 +1697,15 @@ def api_fitcheck():
     """A fit check of one view's holes, to try against the mating part before the part is made.
 
     Body: the /api/export/part body plus fitcheck: {view: top|side|end, kind: pdf|plate|svg,
-    paper: a4|letter, mirror: bool, plate_mm: 1.2..5 (default 2), title, job}.
+    paper: a4|letter, mirror: bool, plate_mm: 1.2..5 (default 2), numbers: bool (default true;
+    the plate's raised hole numbers), title, job}.
     Returns the file: a 1:1 PDF (tiled with overlap when bigger than the paper), an SVG in mm,
-    or an STL hole plate (rings round each hole joined by bars; the body's fit_profile shrink is
-    applied to it). X-CamScan-Info (JSON): {kind, view, holes, skipped, size_mm, pages, labels,
-    warnings, ...}. 400 for malformed input; 422 with a reason when the view has no holes or
-    the part cannot be built."""
+    or an STL hole plate (rings round each hole joined by bars, each hole's number raised on a
+    tab; the body's fit_profile shrink and bed chamfer — or its bed_chamfer_mm — are applied to
+    it). mirror flips every kind for the back face. X-CamScan-Info (JSON): {kind, view, holes,
+    skipped, size_mm, pages, labels, warnings, ...; a plate adds mirror, numbers, number_h_mm,
+    face_up, bed_chamfer_mm}. 400 for malformed input; 422 with a reason when the view has no
+    holes or the part cannot be built."""
     from flask import Response
     import json as _json
     try:
@@ -1570,6 +1731,8 @@ def api_fitcheck():
         return "Invalid input: paper must be a4 or letter", 400
     if not isinstance(fc.get("mirror", False), bool):
         return "Invalid input: mirror must be true or false", 400
+    if not isinstance(fc.get("numbers", True), bool):
+        return "Invalid input: numbers must be true or false", 400
     if not isinstance(fc.get("title") or "", str) or not isinstance(fc.get("job") or "", str):
         return "Invalid input: title and job must be text", 400
     try:
@@ -1587,6 +1750,11 @@ def api_fitcheck():
     if view not in req["views"]:
         return f"There is no {view.capitalize()} view to check. Trace it first.", 422
     req["features"] = True
+    # The plate prints with the part's bed chamfer (the request's, else the profile's), so its
+    # holes are the part's holes; the build itself is only read for where the holes are.
+    plate_chamfer = req.pop("bed_chamfer_mm", None)
+    if plate_chamfer is None:
+        plate_chamfer = (req.get("fit_profile") or {}).get("bed_chamfer_mm") or 0.0
     try:
         res = build_part(preview=True, for_print=False, **req)
     except PartError as e:
@@ -1616,7 +1784,9 @@ def api_fitcheck():
                 shrink = (1.0 + (fit.get("shrink_xy_pct") or 0.0) / 100.0,
                           1.0 + (fit.get("shrink_z_pct") or 0.0) / 100.0)
             _name, prof = fit_profile.active_profile()
-            tris, m = fitcheck.plate(pat, plate_mm, bed_mm=prof.get("bed_mm"), shrink=shrink)
+            tris, m = fitcheck.plate(pat, plate_mm, bed_mm=prof.get("bed_mm"), shrink=shrink, mirror=mirror,
+                                     numbers=fc.get("numbers", True) is not False,
+                                     bed_chamfer_mm=plate_chamfer)
             fd, path = tempfile.mkstemp(suffix=".stl")
             os.close(fd)
             try:
@@ -1643,13 +1813,14 @@ def api_fitcheck():
         meta["warnings"] = meta["warnings"][:2]
         meta.pop("labels", None)
         hdr = _json.dumps(meta, ensure_ascii=True)
-    name = f"hole-check-{view}" + ("-mirrored" if mirror and kind != "plate" else "") + "." + ext
+    name = f"hole-check-{view}" + ("-mirrored" if mirror else "") + "." + ext
     return Response(payload, mimetype=mime, headers={
         "Content-Disposition": f"attachment; filename={name}", "X-CamScan-Info": hdr})
 
 
 @server.route("/api/plane", methods=["POST"])
-@_logged("plane", req=lambda d: {"height_mm": d.get("height_mm")})
+@_logged("plane", req=lambda d: {"height_mm": _face_height(d.get("height_mm")), "from_height_mm": _face_height(d.get("from_height_mm")),
+                                  "maps": d.get("homography_maps") if isinstance(d.get("homography_maps"), str) else None})
 def api_plane():
     """Homography for a plane parallel to the marker's, `height_mm` above it.
 
@@ -1667,6 +1838,16 @@ def api_plane():
     already taken. Correcting is worthwhile even when the focal length was assumed rather
     than read from EXIF: on synthetic renders a 21% focal error still turned +11.1% into
     -2.9%, because the focal error scales only the (small) correction term.
+
+    `homography_maps: "px_to_mm"` is the squared-up scale's mode (image px -> plane mm, an
+    exact metric rectification, e.g. Square up's), moving the scale from the face at
+    `from_height_mm` (default 0, the ruler's) to the face at `height_mm`:
+        { homography, homography_maps: "px_to_mm", height_mm, from_height_mm,
+          plane_distance_mm: D | null, focal_px | null, image_size (needed when D is null) }
+    D is the camera's perpendicular distance to the RULER's plane, as /api/square_up returned
+    it; null (a scale saved before it did) derives it from the pose with this focal length.
+    Returns { ok, homography, applied_height_mm, plane_distance_mm, height_change_pct,
+    from_height_mm }. Absent or "px_to_unit_square" is the marker mode above, unchanged.
     """
     from flask import jsonify
     data = _json_body()
@@ -1675,23 +1856,31 @@ def api_plane():
         from camera_geometry import (homography_at_height, parallax_error_pct,
                                      working_distance_mm, default_focal_px)
     except Exception:
-        return jsonify(ok=False, error="unavailable"), 500
+        return jsonify(ok=False, error="unavailable",
+                       reason="The height correction is not available on this server."), 503
 
     H = data.get("homography")
     if not (isinstance(H, list) and len(H) == 3
             and all(isinstance(r, list) and len(r) == 3 for r in H)):
-        return jsonify(ok=False, error="bad_homography"), 400
+        return jsonify(ok=False, error="bad_homography", reason="The scale's homography must be a 3x3 matrix."), 400
     try:
         H = [[float(v) for v in row] for row in H]
-    except (TypeError, ValueError):
-        return jsonify(ok=False, error="bad_homography"), 400
+    except (TypeError, ValueError, OverflowError):
+        return jsonify(ok=False, error="bad_homography", reason="The scale's homography must be numbers."), 400
     if not all(math.isfinite(v) for row in H for v in row):
-        return jsonify(ok=False, error="bad_homography"), 400
+        return jsonify(ok=False, error="bad_homography", reason="The scale's homography has non-finite numbers."), 400
+
+    maps = data.get("homography_maps")
+    if maps == "px_to_mm":
+        return _plane_px_to_mm(data, H)
+    if maps not in (None, "px_to_unit_square"):
+        return jsonify(ok=False, error="bad_homography_maps",
+                       reason='homography_maps must be "px_to_unit_square" or "px_to_mm".'), 400
 
     def _pos(key):
         try:
             v = float(data.get(key))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):    # OverflowError: a 400-digit JSON integer
             return None
         return v if math.isfinite(v) and v > 0 else None
 
@@ -1709,7 +1898,7 @@ def api_plane():
 
     try:
         height_mm = float(data.get("height_mm", 0.0))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return jsonify(ok=False, error="bad_height"), 400
     if not math.isfinite(height_mm):
         return jsonify(ok=False, error="bad_height"), 400
@@ -1735,11 +1924,77 @@ def api_plane():
                    error_removed_pct=(round(removed, 2) if removed is not None else None))
 
 
+def _plane_px_to_mm(data, H):
+    """/api/plane for a px -> mm scale (Square up's): move it from the face at
+    `from_height_mm` to the face at `height_mm`, through the camera's distance D to the ruler's
+    plane — camera_geometry.homography_mm_at_height. O(1) work."""
+    from flask import jsonify
+    from camera_geometry import (MAX_HEIGHT_FRACTION, default_focal_px, homography_mm_at_height,
+                                 plane_distance_from_homography_mm)
+
+    def bad(code, reason):
+        return jsonify(ok=False, error=code, reason=reason), 400
+
+    try:
+        det = float(np.linalg.det(np.array(H, float)))
+    except (np.linalg.LinAlgError, ValueError):
+        det = 0.0
+    if not math.isfinite(det) or abs(det) < 1e-18 or H[2][2] == 0.0:
+        return bad("bad_homography", "The scale's homography is degenerate.")
+    raw1, raw0 = data.get("height_mm"), data.get("from_height_mm")
+    h1 = _face_height(raw1, default=None)
+    h0 = _face_height(raw0)
+    if h1 is None or h0 is None:
+        out_of_range = False
+        for v in (raw1, raw0):
+            try:
+                out_of_range |= (not isinstance(v, bool) and math.isfinite(float(v)) and abs(float(v)) > 500.0)
+            except (TypeError, ValueError, OverflowError):
+                pass
+        return bad("height_out_of_range" if out_of_range else "bad_height", _BAD_HEIGHT_REASON)
+
+    D = data.get("plane_distance_mm")
+    if D is not None:
+        try:
+            D = float(D) if not isinstance(D, bool) else float("nan")
+        except (TypeError, ValueError, OverflowError):
+            D = float("nan")
+        if not (math.isfinite(D) and 1.0 <= D <= 100000.0):
+            return bad("bad_plane_distance", "The camera's distance to the ruler must be between 1 and 100000 mm.")
+    else:
+        # A squared-up scale saved before Square up returned D: the pose gives it, exact when
+        # this focal length is the one Square up used. The H in force is at h0, so the ruler's
+        # plane is h0 farther away than the pose's plane.
+        size = data.get("image_size") if isinstance(data.get("image_size"), dict) else {}
+        w, hh = _pos_from(size, "width"), _pos_from(size, "height")
+        if w is None or hh is None or w > 100000 or hh > 100000:
+            return bad("bad_image_size", "image_size {width, height} is needed when the camera's distance is not known.")
+        f = _pos_from(data, "focal_px") or default_focal_px(w, hh)
+        Dp = plane_distance_from_homography_mm(H, f, w / 2.0, hh / 2.0)
+        if Dp is None or not math.isfinite(Dp + h0) or not (1.0 <= Dp + h0 <= 100000.0):
+            return jsonify(ok=False, error="pose_unavailable",
+                           reason="Could not work out how far the camera was from this scale — "
+                                  "press Square up again, then set the face height."), 200
+        D = Dp + h0
+    for h in (h0, h1):
+        if abs(h) >= D * MAX_HEIGHT_FRACTION:
+            return bad("height_out_of_range",
+                       f"A face {abs(h):g} mm {'below' if h < 0 else 'above'} the ruler is more than a third of the way "
+                       f"to the camera (about {D:.0f} mm away), so it can't be corrected — lay the ruler on that face "
+                       "and re-shoot.")
+    try:
+        H1 = homography_mm_at_height(H, D, h1, from_height_mm=h0)
+    except ValueError as e:
+        return bad("bad_homography", str(e))
+    return jsonify(ok=True, homography=H1, applied_height_mm=h1, plane_distance_mm=round(D, 3),
+                   height_change_pct=round(100.0 * ((D - h1) / D - 1.0), 2), from_height_mm=h0)
+
+
 def _pos_from(d, key):
     """A strictly-positive finite float from dict `d`, or None."""
     try:
         v = float(d.get(key))
-    except (TypeError, ValueError, AttributeError):
+    except (TypeError, ValueError, AttributeError, OverflowError):
         return None
     return v if math.isfinite(v) and v > 0 else None
 
@@ -1844,9 +2099,16 @@ def api_trace():
 
     fg_points, bg_points = _points("fg"), _points("bg")
 
+    # The photo's scale in the POSTed image's px: holes are then kept down to 2.5 mm across
+    # (auto_outline._holes); without it, the old share-of-the-part rule.
+    min_hole_d_px = None
+    mmpp = data.get("mm_per_px")
+    if isinstance(mmpp, (int, float)) and not isinstance(mmpp, bool) and math.isfinite(mmpp) and 1e-4 <= mmpp <= 100:
+        min_hole_d_px = TRACE_MIN_HOLE_MM / float(mmpp)
+
     try:
         res = auto_outline_full(img, seed=seed, exclude_boxes=exclude, simplify=simplify, roi=roi,
-                                fg_points=fg_points, bg_points=bg_points)
+                                fg_points=fg_points, bg_points=bg_points, min_hole_d_px=min_hole_d_px)
     except Exception as e:
         print(f"[trace] error: {e}")
         return jsonify(ok=False, error="trace_failed"), 500
@@ -1906,9 +2168,72 @@ def api_trace():
             extra["weak"] = weak
     except Exception as e:
         print(f"[trace] weak-edge check skipped: {e}")
+    holes = res.get("holes") or []
+    # The ruler lying on the part is the scale, not a hole: traced on a Top photo it came back
+    # as "+ 1 hole", and left alone the 3-D part got a ruler-shaped slot cut through it.
+    if isinstance(ruler, (list, tuple)) and len(ruler) == 2 and holes:
+        try:
+            ra, rb = [[float(q[0]), float(q[1])] for q in ruler]
+            if all(math.isfinite(v) for v in ra + rb):
+                kept = [h for h in holes if not _hole_on_ruler(h, ra, rb)]
+                if len(kept) < len(holes):
+                    extra["ruler_holes_removed"] = len(holes) - len(kept)
+                    holes = kept
+        except (TypeError, ValueError, IndexError):
+            pass
+    if isinstance(res.get("holes_ignored"), int) and res["holes_ignored"] > 0:
+        extra["holes_ignored"] = int(res["holes_ignored"])
+    # Round blobs inside the outline that look like holes but were filled by the segmentation
+    # (auto_outline._small_holes): counted, so the page can say how many to add by hand —
+    # five 6.6-8.4 mm mounting holes used to vanish without a word. Not the ruler's marks.
+    missed = res.get("holes_missed")
+    if isinstance(missed, list) and missed:
+        n_missed = 0
+        for c in missed[:200]:
+            try:
+                cx, cy = float(c[0]), float(c[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if isinstance(ruler, (list, tuple)) and len(ruler) == 2:
+                try:
+                    ra, rb = [[float(q[0]), float(q[1])] for q in ruler]
+                    if _hole_on_ruler({"shape": "circle", "cx": cx, "cy": cy, "r": 0.0}, ra, rb):
+                        continue
+                except (TypeError, ValueError, IndexError):
+                    pass
+            n_missed += 1
+        if n_missed:
+            extra["holes_missed"] = n_missed
     # `points` is the outer boundary (unchanged shape for older clients); `holes` are interior
     # loops (a box-end ring, bolt holes) the client drops in as extra closed profiles.
-    return jsonify(ok=True, points=outer, holes=res.get("holes") or [], **extra)
+    return jsonify(ok=True, points=outer, holes=holes, **extra)
+
+
+TRACE_MIN_HOLE_MM = 2.5        # smaller traced holes are glare or texture, not a feature to cut
+
+
+def _hole_on_ruler(h, ra, rb):
+    """Whether a traced hole lies on the scale line's ruler: its centre within its own size
+    (plus 4% of the line, at least 4 px) of the segment ra-rb, in the posted image's px."""
+    if not isinstance(h, dict):
+        return False
+    if h.get("shape") == "circle":
+        c = np.array([float(h["cx"]), float(h["cy"])])
+        ext = float(h["r"])
+    else:
+        pts = np.asarray(h.get("points") or [], float)
+        if pts.ndim != 2 or len(pts) < 3:
+            return False
+        c = pts.mean(axis=0)
+        ext = float(np.max(np.linalg.norm(pts - c, axis=1)))
+    a, b = np.asarray(ra, float), np.asarray(rb, float)
+    ab = b - a
+    L = float(np.linalg.norm(ab))
+    if L < 1.0:
+        return False
+    t = min(1.0, max(0.0, float(np.dot(c - a, ab) / (L * L))))
+    d = float(np.linalg.norm(c - (a + t * ab)))
+    return d <= ext + max(4.0, 0.04 * L)
 
 
 @server.route("/api/outline/straighten", methods=["POST"])
@@ -2031,8 +2356,29 @@ def api_symmetric():
     return jsonify(ok=True, **res)
 
 
+_BAD_HEIGHT_REASON = "The face height must be a number of millimetres between −500 and 500."
+
+
+def _face_height(v, default=0.0):
+    """A face height in mm from untrusted JSON: a number or a numeric string, finite, within
+    ±500 mm (past that no phone photo of a part makes sense, and the plane would be at or
+    behind the camera). Absent or null is `default`; anything else (a bool, a list, "x", NaN,
+    1e6) is None."""
+    if v is None:
+        return default
+    if isinstance(v, bool) or not isinstance(v, (int, float, str)):
+        return None
+    try:
+        h = float(v.strip()) if isinstance(v, str) else float(v)
+    except (ValueError, OverflowError):
+        return None
+    if not math.isfinite(h) or abs(h) > 500.0:
+        return None
+    return h
+
+
 @server.route("/api/square_up", methods=["POST"])
-@_logged("square_up", req=lambda d: {"reference": d.get("reference"), "has_ruler_image": bool(d.get("ruler_image")), "points_n": len(d.get("points") or []) if isinstance(d.get("points"), list) else 0})
+@_logged("square_up", req=lambda d: {"reference": d.get("reference"), "has_ruler_image": bool(d.get("ruler_image")), "points_n": len(d.get("points") or []) if isinstance(d.get("points"), list) else 0, "height_mm": _face_height(d.get("height_mm"))})
 def api_square_up():
     """Perspective from two edges that are parallel on the part — see square_up.py.
 
@@ -2060,12 +2406,27 @@ def api_square_up():
     (square_up_from_gravity: the face lies level, or stands square to the camera), with no
     outline needed; "auto" uses it after the ruler and before the part's sides, which assume
     the part is a rectangle. The reply then also has `surface` ("level" | "upright").
+    `height_mm` (optional, default 0): the outline is on a face parallel to the ruler, that
+    many mm above it (toward the camera; below is negative) — on the customer's step-pad cover
+    the ruler lay on the top and the outline was the bottom edge, -45. The reply's `H` is then
+    that face's (so an older page still measures the face right), `H_ruler` the ruler's own,
+    with `plane_distance_mm` (the camera's perpendicular distance to the ruler's plane, which
+    is what moves the scale between faces: camera_geometry.homography_mm_at_height),
+    `applied_height_mm`, `height_change_pct` (how much sizes on the face changed) and
+    `height_reason` (why a height was not applied, or null). The ruler check is read at the
+    ruler's own plane, the part at the face.
     """
     from flask import jsonify
     from ruler_check import find_ruler_edges, ruler_report
     from square_up import SquareUpError, long_sides, square_up, square_up_from_gravity
+    from camera_geometry import MAX_HEIGHT_FRACTION, homography_mm_at_height
 
     data = _json_body()
+    # The face's height, checked before any work: a bad one is the page's bug or junk, and
+    # silently squaring up at the ruler's plane instead would read the face several % off.
+    height_mm = _face_height(data.get("height_mm"))
+    if height_mm is None:
+        return jsonify(ok=False, error="bad_height", reason=_BAD_HEIGHT_REASON), 400
     want = data.get("reference") if data.get("reference") in ("ruler", "part", "phone") else "auto"
     gravity = data.get("gravity")
     try:
@@ -2172,7 +2533,28 @@ def api_square_up():
     ruler_found = edges is not None
     if ruler_found and res_r is None and err_r is not None:
         ruler_reason = (f"{ruler_reason}; " if ruler_reason else "") + str(err_r)
-    H = res["H"]
+    # The face the outline is on. The squared-up H is exact on the ruler's plane, which sits
+    # D mm from the camera; a parallel face h mm above it is that plane scaled by (D-h)/D
+    # (camera_geometry.homography_mm_at_height). Past a third of the way to the camera the
+    # estimate is not trusted: the ruler's plane is kept, with the reason.
+    H_ruler = res["H"]
+    D = float(res.get("plane_distance_mm") or 0.0)
+    applied, height_reason = 0.0, None
+    if height_mm and not (D > 0 and abs(height_mm) < D * MAX_HEIGHT_FRACTION):
+        height_reason = (f"A face {abs(height_mm):g} mm {'below' if height_mm < 0 else 'above'} the ruler is more "
+                         f"than a third of the way to the camera (about {D:.0f} mm away), so it can't be "
+                         "corrected — lay the ruler on that face and re-shoot.")
+    elif height_mm:
+        applied = height_mm
+
+    def at_face(Hr):
+        return homography_mm_at_height(Hr, D, applied) if applied else Hr
+    try:
+        H = at_face(H_ruler)
+    except ValueError:
+        return refuse("Could not square up this photo.")
+    if not all(math.isfinite(v) for row in H for v in row):
+        return refuse("Could not square up this photo.")
     other = None
     if ref == "ruler" and sides is not None:
         other = "part"
@@ -2183,8 +2565,8 @@ def api_square_up():
         other = "part"
     elif ref == "part" and gravity is not None and err_g is None:
         other = "phone"
-    part = ruler_report(sides, H) if sides is not None else None
-    check = ruler_report(edges, H) if edges is not None else None
+    part = ruler_report(sides, H) if sides is not None else None          # the outline: at the face
+    check = ruler_report(edges, H_ruler) if edges is not None else None   # the ruler: at its own plane
     if part is not None and ref == "ruler" and partial:
         # One edge was assumed parallel to the other, so the ruler says nothing about a tilt
         # along it, and whatever taper the part's sides show may be that tilt.
@@ -2201,15 +2583,22 @@ def api_square_up():
             Rm = np.array([[c_, -s_], [s_, c_]])
             e2 = [(m_ + Rm @ (p0 - m_)).tolist(), (m_ + Rm @ (p1 - m_)).tolist()]
             try:
-                w_ = ruler_report(sides, square_up(edges[0], e2, *args, min_converge_deg=0.0)["H"])["width_mm"]
+                # The same face as the part above: a redo at the ruler's plane would put
+                # the height's few % into the taper's doubt.
+                w_ = ruler_report(sides, at_face(square_up(edges[0], e2, *args, min_converge_deg=0.0)["H"]))["width_mm"]
                 tapers.append(w_[1] - w_[0])
-            except SquareUpError:
+            except (SquareUpError, ValueError):
                 pass
         if len(tapers) == 2:
             part["taper_sigma_mm"] = round(abs(tapers[0] - tapers[1]) / 2.0, 2)
+    out = dict(res)
+    out.update(H=H, H_ruler=H_ruler, plane_distance_mm=(round(D, 3) if D > 0 else None),
+               applied_height_mm=applied,
+               height_change_pct=(round(100.0 * ((D - applied) / D - 1.0), 2) if D > 0 else 0.0),
+               height_reason=height_reason)
     return jsonify(ok=True, reference=ref, other=other, sides=sides, ruler_edges=edges,
                    part=part, ruler_check=check, partial=partial, ruler_reason=ruler_reason,
-                   ruler_found=ruler_found, **res)
+                   ruler_found=ruler_found, **out)
 
 
 def _decode_data_url(durl):

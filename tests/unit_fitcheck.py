@@ -13,7 +13,10 @@ profile measured on a test coupon. Every check here uses synthetic parts:
     mirror flips it, a 700 mm pattern tiles onto 3 A4 pages, a big one onto A1 A2 B1 B2;
   - the SVG: width and height in mm, holes at their coordinates, slots as slots;
   - the hole plate: watertight, plate_mm thick, one hole per feature at d_cut and its centre,
-    a bed warning, shrink;
+    a bed warning, shrink; a raised number beside each hole (0.8 mm strokes, 0.6 mm proud, never
+    over a hole), the one-barbed arrow on hole 1; mirror: the back face's plate (x = -u, its
+    arrow turned half round, its numbers still readable), named -mirrored; numbers: false; the
+    body's bed chamfer; a Side flipped end for end gives the face the photo saw, as the PDF;
   - /api/fitcheck: 422 when the view has no holes or the part cannot be built, 400 for junk;
   - /api/export/stl format step / obj parse, and a cover comes Z up for CAD.
 
@@ -397,9 +400,11 @@ def main():
     info = json.loads(r.headers.get("X-CamScan-Info") or "{}")
     tris = read_stl(r.data) if r.status_code == 200 else np.zeros((0, 3, 3))
     rep = mesh_report(tris)
-    check("kind plate: a watertight STL, 2.5 mm thick, one piece",
+    # 2.5 mm of plate, and the hole numbers standing 0.6 mm proud of it.
+    check("kind plate: a watertight STL, 2.5 mm thick (+0.6 mm numbers), one piece",
           r.status_code == 200 and rep["watertight"] and rep["oriented"] and info.get("pieces") == 1
-          and abs(tris.reshape(-1, 3)[:, 2].max() - 2.5) < 1e-5, f"{r.status_code} {rep} {info}")
+          and abs(tris.reshape(-1, 3)[:, 2].max() - 3.1) < 1e-4 and info.get("numbers") is True,
+          f"{r.status_code} {rep} {info}")
     pm = as_man(tris)
     inner = [x for x in rings_at(pm, 1.2) if x[0] < 0]
     want = {(20.0, 30.0): 4.5, (70.0, 30.0): None, (50.0, 12.0): d3}
@@ -420,10 +425,98 @@ def main():
     info = json.loads(r.headers.get("X-CamScan-Info") or "{}")
     check("a plate bigger than the active profile's bed is warned about in the header",
           r.status_code == 200 and any("bed" in w for w in info.get("warnings", [])), json.dumps(info)[:300])
-    r = fit({"top": hv}, {"view": "top", "kind": "plate"}, fit_profile={"shrink_xy_pct": 1.0, "shrink_z_pct": 0.5})
+    r = fit({"top": hv}, {"view": "top", "kind": "plate", "numbers": False},
+            fit_profile={"shrink_xy_pct": 1.0, "shrink_z_pct": 0.5})
     ts = read_stl(r.data) if r.status_code == 200 else np.zeros((1, 3, 3))
     check("the body's fit_profile shrink scales the plate (z 2.0 -> 2.01)",
           abs(ts.reshape(-1, 3)[:, 2].max() - 2.01) < 1e-5, str(ts.reshape(-1, 3)[:, 2].max()))
+
+    # --- 6b. the plate's numbers, which face is up, the mirrored plate, the bed chamfer ----------
+    # A customer holding the plate against the truck's step has to say which hole is off, and
+    # has to hold the plate the right way round; the back face's plate is the mirror image.
+    import manifold3d as mf
+    import fitcheck as FCm
+
+    def plate_of(fc, **kw):
+        rr = fit({"top": hv}, dict({"view": "top", "kind": "plate"}, **fc), **kw)
+        inf = json.loads(rr.headers.get("X-CamScan-Info") or "{}")
+        return rr, inf, (as_man(read_stl(rr.data)) if rr.status_code == 200 else None)
+
+    def digit_pieces(man, top):
+        return [mf.CrossSection([p]) for p in man.slice(top + FCm.DIGIT_RAISE / 2).to_polygons()]
+
+    r, info, pm = plate_of({})
+    dg = digit_pieces(pm, 2.0)
+    one = min(dg, key=lambda c: c.area()) if dg else None
+    ob = one.bounds() if one is not None else (0, 0, 0, 0)
+    ocx, ocy = (ob[0] + ob[2]) / 2.0, (ob[1] + ob[3]) / 2.0
+    check("the plate carries a raised number per hole: 3 digits 0.6 mm proud, the '1' a single 0.8 x 5 mm "
+          "stroke next to hole 1",
+          len(dg) == 3 and abs(one.area() - FCm.DIGIT_STROKE * FCm.DIGIT_H) < 0.01
+          and abs((ob[2] - ob[0]) - 0.8) < 0.01 and abs((ob[3] - ob[1]) - 5.0) < 0.01
+          and math.hypot(ocx - 20, ocy - 30) < 16 and info.get("number_h_mm") == 5.0,
+          f"{len(dg)} {[round(c.area(), 2) for c in dg]} {ob}")
+    check("... legible from a 0.4 mm nozzle: strokes two widths wide, gaps over a millimetre, 3 layers tall",
+          FCm.DIGIT_STROKE >= 0.8 and FCm.DIGIT_GAP >= 1.0 and FCm.DIGIT_RAISE >= 0.6
+          and (FCm.DIGIT_H - 3 * FCm.DIGIT_STROKE) / 2 >= 1.2 and FCm.DIGIT_W - 2 * FCm.DIGIT_STROKE >= 1.2)
+    plate_holes = [x for x in rings_at(pm, 1.0) if x[0] < 0]
+    clear = all(math.hypot(((c.bounds()[0] + c.bounds()[2]) / 2) - h[1][0],
+                           ((c.bounds()[1] + c.bounds()[3]) / 2) - h[1][1]) > h[3].max() / 2 + 2.0
+                for c in dg for h in plate_holes)
+    check("... no number sits over a hole", clear and len(plate_holes) == 3)
+
+    def has_vertex(man, z, pt, tol=0.05):
+        return any(np.hypot(*(np.asarray(p, float) - pt).T).min() < tol for p in man.slice(z).to_polygons())
+
+    def arrow_pts(inf, x1, v1, sx):
+        side = 1 if inf.get("arrow_side") == "+v" else -1
+        ay = v1 + side * (4.5 / 2 + FCm.RING_MM + 2.5 + (5.0 if side * sx < 0 else 0.0))
+        return (x1 + 8 * sx, ay - 1.5 * sx), (x1 + 2 * sx, ay + 3.5 * sx)
+    tip, barb = arrow_pts(info, 20.0, 30.0, 1)
+    check("the arrow on hole 1 points along +u with its one barb on its left (face up shows it there)",
+          info.get("arrow_x") == 1 and has_vertex(pm, 1.0, tip) and has_vertex(pm, 1.0, barb)
+          and "spike" in (info.get("face_up") or ""), f"{info.get('arrow_side')} {tip} {barb}")
+
+    rm, im, mm_ = plate_of({"mirror": True})
+    inner_m = sorted((round(x[1][0], 2), round(x[1][1], 2)) for x in rings_at(mm_, 1.0) if x[0] < 0) if mm_ else []
+    check("mirror: true gives the back face's plate: holes at x = -u, named -mirrored, and it says so",
+          rm.status_code == 200 and inner_m == [(-70.0, 30.0), (-50.0, 12.0), (-20.0, 30.0)]
+          and "hole-check-top-mirrored.stl" in (rm.headers.get("Content-Disposition") or "")
+          and im.get("mirror") is True and "back face" in (im.get("side") or ""), f"{inner_m} {im}")
+    tip, barb = arrow_pts(im, -20.0, 30.0, -1)
+    check("... its arrow still points along +u (now -x), turned half round: the barb stays on its left",
+          im.get("arrow_x") == -1 and has_vertex(mm_, 1.0, tip) and has_vertex(mm_, 1.0, barb), f"{tip} {barb}")
+    two = [c for c in digit_pieces(mm_, 2.0) if abs(c.area() - FCm.DIGIT_STROKE * FCm.DIGIT_H) > 0.5]
+    readable = False
+    for c in two:
+        b = c.bounds()
+        if math.hypot((b[0] + b[2]) / 2 + 70, (b[1] + b[3]) / 2 - 30) > 16:
+            continue                                     # hole 3's digit, not hole 2's
+        ym, s_ = (b[1] + b[3]) / 2, FCm.DIGIT_STROKE
+        upper_right = c ^ mf.CrossSection.square([s_ * 0.6, 0.8]).translate([b[2] - s_ * 0.8, ym + 0.8])
+        upper_left = c ^ mf.CrossSection.square([s_ * 0.6, 0.8]).translate([b[0] + s_ * 0.2, ym + 0.8])
+        readable = upper_right.area() > 0.3 and upper_left.area() < 1e-6
+    check("... and its numbers still read the right way round (the 2's upper stroke on the right, not a 5)",
+          readable, str([c.bounds() for c in two]))
+    r0, i0, p0 = plate_of({"numbers": False})
+    check("numbers: false leaves a flat plate, exactly plate_mm thick",
+          r0.status_code == 200 and i0.get("numbers") is False and p0 is not None
+          and abs(p0.bounding_box()[5] - 2.0) < 1e-5 and not digit_pieces(p0, 2.0), str(i0.get("numbers")))
+    rc, ic, pc = plate_of({}, bed_chamfer_mm=0.4)
+    h01 = [x for x in rings_at(pc, 0.1) if x[0] < 0 and math.hypot(x[1][0] - 20, x[1][1] - 30) < 0.1] if pc else []
+    h1 = [x for x in rings_at(pc, 1.0) if x[0] < 0 and math.hypot(x[1][0] - 20, x[1][1] - 30) < 0.1] if pc else []
+    check("the body's bed chamfer reaches the plate: hole 1 is 4.5 + 0.6 mm at z 0.1, 4.5 mm at z 1",
+          ic.get("bed_chamfer_mm") == 0.4 and len(h01) == 1 and len(h1) == 1
+          and abs(h01[0][2] - 5.1) < 0.03 and abs(h1[0][2] - 4.5) < 0.03,
+          f"{ic.get('bed_chamfer_mm')} {[round(x[2], 3) for x in h01]} {[round(x[2], 3) for x in h1]}")
+    side_v = {"points": rect(100, 20), "holes": [circ(30, 10, 2)], "hole_specs": [{"type": "clearance", "size": "M3"}],
+              "flip_h": True}
+    rs = cli.post("/api/fitcheck", json={"views": {"side": side_v}, "depth_mm": 60,
+                                         "fitcheck": {"view": "side", "kind": "plate"}})
+    ps = as_man(read_stl(rs.data)) if rs.status_code == 200 else None
+    hs = [x[1][0] for x in rings_at(ps, 1.0) if x[0] < 0] if ps else []
+    check("a Side flipped end for end: its unmirrored plate is the face the photo saw (x = -70), as the PDF",
+          len(hs) == 1 and abs(hs[0] + 70.0) < 0.05, str(hs))
 
     # --- 7. refusals ---------------------------------------------------------------------------
     r = fit({"top": TOP}, {"view": "top", "kind": "pdf"})
@@ -452,6 +545,7 @@ def main():
         "mirror text": {"view": "top", "mirror": "yes"}, "plate thin": {"view": "top", "kind": "plate", "plate_mm": 1.0},
         "plate thick": {"view": "top", "kind": "plate", "plate_mm": 6}, "plate text": {"view": "top", "plate_mm": "x"},
         "title not text": {"view": "top", "title": {"a": 1}},
+        "numbers text": {"view": "top", "kind": "plate", "numbers": "yes"},
     }
     codes = {k: fit({"top": hv}, fc).status_code for k, fc in junk.items()}
     codes["views junk"] = cli.post("/api/fitcheck", json={"views": [1], "fitcheck": {"view": "top"}}).status_code

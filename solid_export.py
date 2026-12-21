@@ -899,3 +899,166 @@ def shell_volume_mm3(outer, cavities, plate_holes, through_holes, depth, wall) -
     a_p = sum(A(h) for h in plate_holes)
     a_c = sum(A(c) for c in cavities)
     return (a_o - a_t - a_p) * wall + (a_o - a_t - a_c) * (depth - wall)
+
+
+# ---------------------------------------------------------------------------------------
+# Automatic posts round a cover's holes (build_shell's rule, for the general builder)
+# ---------------------------------------------------------------------------------------
+def shell_hole_posts(outer: Sequence[Sequence[float]], holes: Sequence[Sequence[Sequence[float]]],
+                     wall_mm: float) -> List[bool]:
+    """Which of a Top-only cover's holes build_shell would run the full depth inside a solid
+    post: True where the hole is not comfortably over the cavity (see _cavity: the cavity is
+    carved back one wall from it, so the post is the hole grown by the wall, OD = d + 2 x wall,
+    joined to the side wall). False for a hole that only pierces the plate, and for one whose
+    centre is outside the outline (build_shell does not cut those either).
+
+    part_builder sends a Top-only cover with any typed hole, typed distance or hole pattern
+    through its general builder instead of build_shell, and the plain traced holes there used
+    to lose these posts: a screw hole 2 mm from the edge came out as a hole in a bare plate
+    with the wall's inside face cutting across it. This is the same classification, from the
+    same raster, so a hole gets the same post either way."""
+    n = len(holes or [])
+    out = [False] * n
+    o = _ring_array(outer)
+    try:
+        wall = float(wall_mm)
+    except (TypeError, ValueError):
+        return out
+    if o is None or abs(signed_area(o)) <= 0 or not (math.isfinite(wall) and wall >= MIN_WALL_MM):
+        return out
+    o = _orient(o, ccw=True)
+    idx, rings = [], []
+    for i, h in enumerate(holes or []):
+        hr = _ring_array(h)
+        if hr is None or abs(signed_area(hr)) <= 0:
+            continue
+        if cv2.pointPolygonTest(o.astype(np.float32),
+                                (float(hr[:, 0].mean()), float(hr[:, 1].mean())), False) < 0:
+            continue                                          # same rule as build_shell
+        rings.append(_orient(hr, ccw=False))
+        idx.append(i)
+    if not rings:
+        return out
+    _cav, _plate, through, _n = _cavity(o, wall, rings)
+    posted = {id(h) for h in through}
+    for i, r in zip(idx, rings):
+        out[i] = id(r) in posted
+    return out
+
+
+# ---------------------------------------------------------------------------------------
+# Bed-side chamfer (elephant's-foot compensation), for the printed file only
+# ---------------------------------------------------------------------------------------
+# The first layer is squashed onto the bed and spreads by roughly 0.2-0.5 mm on a 0.4 mm
+# nozzle: an outline that has to drop into a recess, or a hole that has to go over a stud, is
+# tight at the bottom edge only — just where it first meets the mating part. A small 45 deg
+# chamfer on every edge that touches the bed, and the matching countersink on every hole that
+# opens there, takes that squash back. It is cut as thin steps (BED_CHAMFER_STEP_MM, half
+# the usual 0.2 mm layer), each the bed face's outline inset by what the chamfer is at that
+# height. The step edges sit at 0.05 + 0.1 k mm so every height a slicer samples a 0.1 or
+# 0.2 mm layer at (0.1, 0.2, 0.3 ...) falls in the middle of a step, where the inset is exact.
+# Steps of 0.05 mm on an 850 mm step-pad cover traced with 2000 points made 130,000 triangles
+# for a 0.4 mm chamfer (17,000 without) and took 4 s; at 0.1 mm with mitred insets it is a
+# fraction of that, and no slicer can tell the difference.
+BED_CHAMFER_STEP_MM = 0.1
+BED_CHAMFER_MIN_MM = 0.1
+# What a bed chamfer must leave on the bed: two extrusion widths of a 0.4 mm nozzle. Opening
+# by the chamfer alone passed a 1.2 mm rim at 0.5 mm, leaving a 0.24 mm first layer round a
+# 280 mm rim, which a slicer drops.
+BED_FOOT_MIN_MM = 0.8
+_BED_SLICE_MM = 0.01
+
+
+def _thinner_than(sec, r: float) -> bool:
+    """True when some of a section is thinner than 2r: opening it by a disc of radius r (shrink,
+    grow back) removes more than the rounding of its convex corners. Each corner loses
+    (1 - pi/4) r^2 at a right angle; a strip loses its whole length times its width."""
+    import manifold3d as mf
+    opened = sec.offset(-r, mf.JoinType.Round).offset(r, mf.JoinType.Round)
+    lost = sec - opened
+    if lost.is_empty():
+        return False
+    return any(p.area() > 2.0 * r * r for p in lost.decompose())
+
+
+def bed_chamfer_plan(man, chamfer_mm: float) -> Tuple[float, Optional[str]]:
+    """(the chamfer to cut, a warning or None) for a solid as it lies on the bed (lowest z).
+    Where some of the face on the bed is thinner than two chamfers (the rim of a cover printed
+    open side down, a bridge between a hole and the edge), a full chamfer from both sides
+    would eat it and lift it off the bed: the chamfer is cut back in 0.1 mm steps until it
+    fits, or left off below BED_CHAMFER_MIN_MM, and the warning says so."""
+    c = float(chamfer_mm or 0.0)
+    if not (math.isfinite(c) and c > 0):
+        return 0.0, None
+    bb = man.bounding_box()
+    s0 = man.slice(float(bb[2]) + _BED_SLICE_MM)
+    if s0.is_empty() or s0.area() <= 0:
+        return 0.0, None
+    cands = [c]
+    x = c - 0.1
+    while x >= BED_CHAMFER_MIN_MM - 1e-9:
+        cands.append(round(x, 3))
+        x -= 0.1
+    if cands[-1] > BED_CHAMFER_MIN_MM + 1e-9:
+        cands.append(BED_CHAMFER_MIN_MM)
+    for cand in cands:
+        if _thinner_than(s0, cand + BED_FOOT_MIN_MM / 2.0):
+            continue
+        if cand < c - 1e-9:
+            return cand, ("Part of the face on the bed is narrower than {:.1f} mm, so the bed chamfer was made "
+                          "{:g} mm instead of {:g} mm, to leave at least {:g} mm (two nozzle lines) on the bed there."
+                          .format(2 * c + BED_FOOT_MIN_MM, cand, c, BED_FOOT_MIN_MM))
+        return round(c, 3), None
+    return 0.0, ("Part of the face on the bed is narrower than {:.1f} mm, too narrow for a bed chamfer, so none "
+                 "was added. Watch the first layer there.".format(2 * BED_CHAMFER_MIN_MM + BED_FOOT_MIN_MM))
+
+
+def bed_chamfer(man, chamfer_mm: float):
+    """The solid with a chamfer_mm 45 deg chamfer cut round every edge on the bed (its lowest
+    z), holes that open there included. Material at height t above the bed goes where it is
+    within (chamfer - t) of the section's edge at t AND within (chamfer - t) of the bed face's
+    own edge (or outside it): the first rule chamfers a straight or flaring wall without
+    cutting a groove under a rounded edge, the second keeps the inside face of a cover's wall
+    above a thin deck untouched. Call bed_chamfer_plan first for the size."""
+    import manifold3d as mf
+    c = float(chamfer_mm or 0.0)
+    if not (math.isfinite(c) and c > 0):
+        return man
+    bb = man.bounding_box()
+    z0 = float(bb[2])
+    s0 = man.slice(z0 + _BED_SLICE_MM)
+    if s0.is_empty():
+        return man
+    lo = np.array([bb[0], bb[1]], float) - 2.0 - c
+    hi = np.array([bb[3], bb[4]], float) + 2.0 + c
+    big = mf.CrossSection.square((hi - lo).tolist()).translate(lo.tolist())
+    edges = [0.0]
+    e = BED_CHAMFER_STEP_MM / 2.0
+    while e < c - 0.01:
+        edges.append(e)
+        e += BED_CHAMFER_STEP_MM
+    edges.append(c)
+    a0 = s0.area()
+    # Mitred, not rounded: an inset only rounds the material's inside corners, and on a traced
+    # outline every kink of trace noise is one — round joins added an arc of vertices at each.
+    s0 = s0.simplify(0.005)
+    cutters = []
+    for k in range(len(edges) - 1):
+        a, b = edges[k], edges[k + 1]
+        mid = (a + b) / 2.0
+        inset = c - mid
+        sk = man.slice(z0 + mid)
+        keep = s0.offset(-inset, mf.JoinType.Miter, 2.0)
+        # A straight wall's section is the bed face again: the union would add nothing.
+        if not sk.is_empty() and abs(sk.area() - a0) > 1e-6 * max(a0, 1.0):
+            keep = keep + sk.simplify(0.005).offset(-inset, mf.JoinType.Miter, 2.0)
+        ring = big - keep
+        if ring.is_empty():
+            continue
+        zb = z0 - 1.0 if k == 0 else z0 + a              # the first step starts below the bed
+        cutters.append(ring.extrude(z0 + b - zb).translate([0.0, 0.0, zb]))
+    if not cutters:
+        return man
+    cut = mf.Manifold.batch_boolean(cutters, mf.OpType.Add) if len(cutters) > 1 else cutters[0]
+    out = man - cut
+    return man if out.is_empty() else out

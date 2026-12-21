@@ -255,7 +255,9 @@
     wrap.style.cssText = 'margin-top:12px;display:flex;flex-direction:column;align-items:center;gap:6px;';
     var b = document.createElement('button'); b.type = 'button'; b.id = 'cal-landing-quick-btn';
     b.textContent = '📏 Quick measure — just read a part\'s sizes';
-    b.style.cssText = 'min-height:46px;width:100%;padding:10px 14px;border-radius:10px;cursor:pointer;background:#00d4ff;color:#000;border:none;font:700 14px Segoe UI,system-ui,sans-serif;';
+    // A secondary button: in the accent fill it outshone the upload box, the way into the
+    // part workflow (trace, views, 3D) the app is mostly used for.
+    b.style.cssText = 'min-height:46px;width:100%;padding:10px 14px;border-radius:10px;cursor:pointer;background:#151a1f;color:#cfe6ee;border:1px solid #29414c;font:600 14px Segoe UI,system-ui,sans-serif;';
     b.onclick = function(){
       try{ sessionStorage.setItem(NEXT, '1'); }catch(e){}
       var inp = up.querySelector('input[type=file]');

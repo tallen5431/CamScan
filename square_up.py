@@ -13,10 +13,14 @@ down at it — that also fixes the plane: its other direction lies square to the
 the line of sight. Every pixel then maps onto that plane, and the ruler sets the scale.
 
     square_up(side1, side2, ruler, ruler_mm, image_w, image_h, focal_px=None)
-        -> {"H": 3x3 image px -> plane mm, "tilt_deg", "width_change_pct", "focal_px", ...}
+        -> {"H": 3x3 image px -> plane mm, "tilt_deg", "width_change_pct", "focal_px",
+            "plane_distance_mm": the camera's perpendicular distance to the ruler's plane, ...}
 
 Exact when the camera tilted only along the part; it ignores the much smaller part of the
-error from tilting sideways as well. A rectangle of known size laid on the face (Set scale ->
+error from tilting sideways as well. The part's sides still give the right tilt when the
+outline sits at another height than the ruler (a cover's bottom edge, the ruler on its top):
+parallel planes share their vanishing points, so only the scale differs, and
+"plane_distance_mm" is what corrects that (camera_geometry.homography_mm_at_height). A rectangle of known size laid on the face (Set scale ->
 rectangle) is exact in every case and needs no focal length.
 """
 from typing import Any, Dict, Optional, Sequence
@@ -52,7 +56,15 @@ def _seg(s, what):
 
 def _to_mm(H0, ra, rb, L_mm):
     """An image -> plane homography (any scale, turn or hand) made to keep the photo's own
-    orientation and handedness and to read the scale line as `L_mm`."""
+    orientation and handedness and to read the scale line as `L_mm`. Returns (H, s).
+
+    `s` is the scale put on H0 = [d1; d2; n] K^-1, which reads a pixel's ray where it meets
+    the plane n.X = 1. Making the ruler line read L_mm puts the ruler on n.X = s instead, so
+    s is the PERPENDICULAR distance from the camera to the ruler's plane, in mm, for the focal
+    length used (turning, flipping and shifting do not change it). D is what lets a face above
+    or below the ruler be measured after squaring up: on the customer's step-pad cover the
+    outline is the bottom edge 45 mm below the ruler (camera_geometry.homography_mm_at_height).
+    """
     def to_plane(H, p):
         q = H @ p
         if abs(q[2]) < 1e-12:
@@ -84,7 +96,7 @@ def _to_mm(H0, ra, rb, L_mm):
     o = to_plane(H, np.array([0.0, 0.0, 1.0]))
     H = np.array([[1.0, 0.0, -o[0]], [0.0, 1.0, -o[1]], [0.0, 0.0, 1.0]]) @ H
     H = H / H[2, 2] if abs(H[2, 2]) > 1e-12 else H
-    return H
+    return H, s
 
 
 def square_up(side1: Sequence, side2: Sequence, ruler: Sequence, ruler_mm: float,
@@ -153,7 +165,7 @@ def square_up(side1: Sequence, side2: Sequence, ruler: Sequence, ruler_mm: float
                             "Retake it from further above.".format(tilt))
 
     # Image -> plane: the ray through the pixel meets the plane n.X = 1; read it in (d1, d2).
-    H = _to_mm(np.vstack([d1, d2, nrm]) @ Ki, ra, rb, L_mm)
+    H, D = _to_mm(np.vstack([d1, d2, nrm]) @ Ki, ra, rb, L_mm)
 
     # How much the sides' apparent width changed along the part, for the person to see why.
     def width_at(t):
@@ -164,7 +176,8 @@ def square_up(side1: Sequence, side2: Sequence, ruler: Sequence, ruler_mm: float
     w0, w1 = width_at(0.0), width_at(1.0)
     return {"H": H.tolist(), "tilt_deg": round(tilt, 2), "focal_px": round(f, 1),
             "focal_source": f_src, "converge_deg": round(angle, 3),
-            "width_change_pct": round(100.0 * (max(w0, w1) / max(min(w0, w1), 1e-9) - 1.0), 2)}
+            "width_change_pct": round(100.0 * (max(w0, w1) / max(min(w0, w1), 1e-9) - 1.0), 2),
+            "plane_distance_mm": round(D, 3)}
 
 
 def square_up_from_gravity(gravity: Sequence, ruler: Sequence, ruler_mm: float,
@@ -228,10 +241,10 @@ def square_up_from_gravity(gravity: Sequence, ruler: Sequence, ruler_mm: float,
         raise SquareUpError("The phone was {:.0f}° off square to that face — too steep to square "
                             "up from its tilt. Retake it nearer square-on.".format(tilt))
     K = np.array([[f, 0.0, W / 2.0], [0.0, f, Hh / 2.0], [0.0, 0.0, 1.0]])
-    H = _to_mm(np.vstack([d1, d2, nrm]) @ np.linalg.inv(K), ra, rb, L_mm)
+    H, D = _to_mm(np.vstack([d1, d2, nrm]) @ np.linalg.inv(K), ra, rb, L_mm)
     return {"H": H.tolist(), "tilt_deg": round(tilt, 2), "focal_px": round(f, 1),
             "focal_source": f_src, "surface": surface, "down_deg": round(down_deg, 1),
-            "converge_deg": None, "width_change_pct": None}
+            "converge_deg": None, "width_change_pct": None, "plane_distance_mm": round(D, 3)}
 
 
 def long_sides(points: Sequence) -> Sequence:

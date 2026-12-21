@@ -121,7 +121,10 @@ def _preview(pg, action, need=None):
 
 
 def main():
-    env = dict(os.environ, PORT=PORT, HOST="127.0.0.1")
+    # Printer profiles in a temporary file: a profile saved on this machine (data/fit_profiles.json)
+    # would otherwise set the bed and the pin fits this test reads.
+    env = dict(os.environ, PORT=PORT, HOST="127.0.0.1",
+               CAMSCAN_FIT_PROFILES=os.path.join(tempfile.mkdtemp(prefix="camscan-e2e-"), "fit_profiles.json"))
     srv = subprocess.Popen([sys.executable, "app.py"], cwd=str(ROOT), env=env,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
@@ -174,8 +177,10 @@ def main():
             assert body.get("features") is True, "features: true not sent"
             assert "hole_specs" not in body["views"]["top"], "hole_specs sent before any hole was typed"
             sec = "#cal-part-holes-top"
-            assert "Holes (4)" in pg.inner_text(f"{sec} summary"), pg.inner_text(f"{sec} summary")
-            pg.click(f"{sec} summary")
+            summ = pg.inner_text(f"{sec} summary")
+            assert "Holes (4)" in summ and "4 not set" in summ, summ
+            # Holes with no type yet: the section opens by itself (it is the fit-first-time step).
+            assert pg.eval_on_selector(sec, "d=>d.open"), "the Holes section is closed with 4 holes not set"
             pg.wait_for_function("!!(window.CalibHoles.table())", timeout=8000)
             meas = pg.inner_text(f'{sec} [data-meas="0"]')
             assert "4.4" in meas or "4.5" in meas, f"hole 1 measured {meas!r}"
@@ -184,7 +189,14 @@ def main():
             size = pg.eval_on_selector(f'{sec} [data-hole="0"] select[data-f="size"]', "e=>e.value")
             label = pg.eval_on_selector(f'{sec} [data-hole="0"] select[data-f="size"]', "e=>e.options[e.selectedIndex].textContent")
             assert size == "M4", f"preselected size {size!r}"
-            assert "nearest" in label and "mm" in label, f"size option {label!r} does not show the difference"
+            # Short option text that fits a 390 px card; how the trace compares is a line under it.
+            assert label.startswith("M4 · ⌀") and "nearest" not in label, f"size option {label!r}"
+            note = pg.inner_text(f'{sec} [data-size-note="0"]')
+            assert ("nearest to the traced" in note or "closest to the traced" in note) and "mm" in note, f"size note {note!r} does not show the difference"
+            # Where each hole is, in words, and a small numbered map at the top of the section.
+            where = pg.inner_text(f'{sec} [data-where="0"]')
+            assert "left end" in where and "from the left end" in where, f"hole 1 where: {where!r}"
+            pg.wait_for_function(f"document.querySelectorAll('{sec} [data-holes-map] text').length>=4", timeout=5000)
             pg.click(f'{sec} button[data-act="holes-all"]')
             pg.wait_for_function(f"document.querySelectorAll('{sec} select[data-f=\"size\"]').length===4", timeout=5000)
             pg.select_option(f'{sec} [data-hole="1"] select[data-f="slot"]', "u")
@@ -221,7 +233,35 @@ def main():
             nums = pg.evaluate("[...document.querySelectorAll('#cal-part-preview [data-hole-num^=\"top:view:\"] text')].map(t=>t.textContent).sort()")
             assert nums == ["1", "2", "3", "4"], f"hole numbers drawn {nums}"
             pg.wait_for_function(f"(document.querySelector('{sec} [data-pin-after=\"0\"]')||{{}}).textContent&&"
-                                 f"document.querySelector('{sec} [data-pin-after=\"0\"]').textContent.indexOf('after 80.60')>=0", timeout=8000)
+                                 f"document.querySelector('{sec} [data-pin-after=\"0\"]').textContent.indexOf('→ 80.6 mm')>=0", timeout=8000)
+            after = pg.inner_text(f'{sec} [data-pin-after="0"]')
+            assert after.startswith("photo 80.0 mm → 80.6 mm") and after.endswith("✓"), f"spacing result {after!r}"
+
+            # 3a. A typo in a spacing is asked about before anything moves, and a value that
+            # pushes a hole off the part shows ⚠ with the reason, not ✓.
+            pg.select_option(f'{sec} [data-pins] select[data-pin-f="a"]', index=0)
+            pg.select_option(f'{sec} [data-pins] select[data-pin-f="b"]', index=3)
+            photo_txt = pg.inner_text(f'{sec} [data-pin-photo]')
+            assert "85.4 mm" in photo_txt, f"photo distance {photo_txt!r}"
+            pg.fill(f'{sec} [data-pins] input[data-pin-f="mm"]', "854")
+            npins = len(pg.evaluate("window.CalibJob.part().views.top.pins"))
+            pg.click(f'{sec} [data-pins] button[data-pin-f="add"]')
+            pg.wait_for_selector(f'{sec} [data-pin-typo]', timeout=5000)
+            q = pg.inner_text(f'{sec} [data-pin-typo]')
+            assert "You typed 854.0 mm; the photo shows 85.4 mm between holes 1 and 4. A typo?" in q, f"typo question {q!r}"
+            assert len(pg.evaluate("window.CalibJob.part().views.top.pins")) == npins, "a typo was added before it was answered"
+            pg.click(f'{sec} [data-pin-typo] button[data-pin-f="fix"]')
+            assert pg.locator(f'{sec} [data-pin-typo]').count() == 0, "Fix it did not clear the question"
+            pg.click(f'{sec} [data-pins] button[data-pin-f="add"]')
+            pg.wait_for_selector(f'{sec} [data-pin-typo]', timeout=5000)
+            body, j = _preview(pg, lambda: pg.click(f'{sec} [data-pin-typo] button[data-pin-f="use"]'), need='"mm":854')
+            assert j.get("ok"), f"preview with the 854 mm spacing refused: {j.get('error')}"
+            pg.wait_for_function(f"(document.querySelector('{sec} [data-pin-after=\"1\"]')||{{}}).textContent", timeout=8000)
+            warn = pg.inner_text(f'{sec} [data-pin-after="1"]')
+            assert "⚠" in warn and "✓" not in warn and ("off the part" in warn or "moved" in warn), f"854 mm result {warn!r}"
+            print(f"[PASS] a typed spacing 10x the photo is questioned, then shown with ⚠ — {warn}")
+            _preview(pg, lambda: pg.click(f'{sec} [data-pin="1"] button[aria-label="Remove this distance"]'))
+            assert len(pg.evaluate("window.CalibJob.part().views.top.pins")) == npins, "the 854 mm spacing was not removed"
             assert "countersunk" in pg.inner_text(f'{sec} [data-result="0"]').lower(), pg.inner_text(f'{sec} [data-result="0"]')
 
             # 3b. Round the Top's outside corners (◠ in its row).
@@ -290,6 +330,26 @@ def main():
             pf2 = [f for f in j["info"]["features"] if f["src"] == "pattern"]
             pc2 = np.mean([[f["u"], f["v"]] for f in pf2], axis=0)
             assert abs(pc2[0] - pc[0] - 5) < 0.3 and abs(pc2[1] - pc[1]) < 0.3, f"dx 5 moved the pattern {pc} -> {pc2}"
+            where = pg.inner_text("#cal-part-pattern-where")
+            assert where.startswith("Pattern holes now: P1 ") and "from the left end" in where, f"pattern where {where!r}"
+            assert pg.locator("#cal-part-pattern-lineup").is_visible(), "no line-up button though the Top has holes"
+            # 5b. Nudge the pattern so P1 lands on one of the Top's countersunk holes: both would be
+            # cut, so the pattern's holes section says so and offers to copy the type over.
+            vf = [f for f in j["info"]["features"] if f["src"] == "view" and f["role"] == "top"]
+            p1 = [f for f in pf2 if f["i"] == 0][0]
+            tgt = min(vf, key=lambda f: (f["u"] - p1["u"]) ** 2 + (f["v"] - p1["v"]) ** 2)
+            dx, dy = round(5 + tgt["u"] - p1["u"], 2), round(tgt["v"] - p1["v"], 2)
+            pg.fill("#cal-part-pattern-dx", str(dx))
+            pg.dispatch_event("#cal-part-pattern-dx", "change")
+            pg.fill("#cal-part-pattern-dy", str(dy))
+            body, j = _preview(pg, lambda: pg.dispatch_event("#cal-part-pattern-dy", "change"), need='"dy_mm"')
+            pg.wait_for_function("(document.querySelector('[data-holes-warn=\"pattern\"]')||{}).textContent&&"
+                                 "document.querySelector('[data-holes-warn=\"pattern\"]').textContent.indexOf('P1 lands on the Top')>=0",
+                                 timeout=8000)
+            ov = pg.evaluate("document.querySelector('[data-holes-warn=\"pattern\"]').textContent")
+            assert "both are cut" in ov and "countersunk" in ov.lower(), f"overlap warning {ov!r}"
+            assert pg.locator('#cal-part-holes-pattern [data-act="pattern-copy-types"]').count() == 1, "no copy-the-type button"
+            print(f"[PASS] a pattern hole on a typed Top hole is warned about — {ov.strip()[:120]}")
 
             # 6. The job log.
             pg.wait_for_timeout(1500)
@@ -298,6 +358,33 @@ def main():
             ev = [e for e in pg.evaluate("window.CalibLog.events()") if e["kind"] == "holes_set"][-1]
             assert ev["role"] == "top" and ev["n"] == 4 and ev["types"].get("countersink") == 4, ev
 
+            # 7. A pin hole: Slip / Snug / Press, with what each means and which numbers it uses.
+            pg.evaluate("document.getElementById('cal-part-holes-top').open=true")
+            pg.select_option(f'{sec} [data-hole="2"] select[data-f="type"]', "pin")
+            pg.wait_for_selector(f'{sec} [data-hole="2"] select[data-f="fit"]', timeout=5000)
+            fit = pg.eval_on_selector(f'{sec} [data-hole="2"] select[data-f="fit"]', "e=>[e.value,e.disabled,[...e.options].map(o=>o.value)]")
+            assert fit[0] == "snug" and not fit[1] and fit[2] == ["slip", "snug", "press"], f"fit select {fit}"
+            fnote = pg.inner_text(f'{sec} [data-fit-note="2"]')
+            assert "Hole = pin +" in fnote and "mm" in fnote, f"fit note {fnote!r}"
+            measured = pg.evaluate("!!(window.CalibFit && window.CalibFit.measured())")
+            dflt = pg.locator(f'{sec} [data-fit-default="2"]')
+            if measured:
+                assert dflt.count() == 0, "says Default fits though the printer was measured"
+            else:
+                assert dflt.count() == 1 and "built-in Default fits" in dflt.inner_text(), "no word that the Default's fits are used"
+                assert pg.locator(f'{sec} [data-fit-default="2"] button[data-act="fit-setup"]').count() == 1, "no link to Printer fit"
+            assert pg.locator(f'{sec} [data-hole="2"] select[data-f="from"]').count() == 0, "a pin hole asks which face it starts on"
+            body, j = _preview(pg, lambda: pg.select_option(f'{sec} [data-hole="2"] select[data-f="fit"]', "press"), need='"press"')
+            spec = body["views"]["top"]["hole_specs"][2]
+            assert spec["type"] == "pin" and spec["fit"] == "press", f"pin spec {spec}"
+            assert all("fit" not in (s or {}) for k, s in enumerate(body["views"]["top"]["hole_specs"]) if k != 2), "fit sent on a non-pin hole"
+            fp = body.get("fit_profile") or {}
+            assert all(k in fp for k in ("slip_mm", "snug_mm", "press_mm", "bed_chamfer_mm")), f"fit_profile {fp}"
+            assert j.get("ok"), f"pin preview refused: {j.get('error')}"
+            pfeat = [f for f in j["info"]["features"] if f["src"] == "view" and f["role"] == "top" and f["type"] == "pin"]
+            assert len(pfeat) == 1 and pfeat[0]["fit"] == "press" and "pin, press fit" in pfeat[0]["label"], f"pin feature {pfeat}"
+            print(f"[PASS] a pin hole with a press fit reaches the server — {pfeat[0]['label']}, cut ⌀ {pfeat[0]['d_cut']}")
+
             if os.getenv("CAMSCAN_E2E_SHOT"):          # a picture of the dialog, to look at by eye
                 pg.evaluate("document.querySelectorAll('#cal-part-card details').forEach(d=>d.open=true)")
                 pg.evaluate("document.getElementById('cal-part-panel').scrollTop=0")
@@ -305,7 +392,8 @@ def main():
             assert not errors, f"page errors: {errors}"
             browser.close()
         print("E2E_RESULT: PASS (typed holes: M4 countersink preselected, applied to all, slot on hole 2, a spacing "
-              "from '8.06 cm'; hole_specs/pins index-aligned; features back, numbers drawn, spacing after 80.60; "
+              "from '8.06 cm'; hole_specs/pins index-aligned; features back, numbers drawn, spacing photo 80.0 → 80.6 ✓; "
+              "a 10x typo questioned then ⚠; a pattern hole on a Top hole warned; a press-fit pin hole; "
               "settings survive reordering and a re-traced hole; the hole pattern lands centred on the Top and dx moves it; "
               "holes_set/pin_set logged)")
         return 0

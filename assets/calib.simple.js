@@ -207,7 +207,7 @@
       // nothing on the way to Build said so. Only for a ruler line with no plane offset.
       var fh=o.featureHeightMM ? Number(o.featureHeightMM())||0 : 0;
       if(roles.indexOf('top')>=0 && opts.manualMmPerPx && !opts.manualHomography && !fh)
-        notes.push('Hollow cover? From above its outline is the bottom edge. If the ruler lay on top, open 📐 → Measuring a raised face and enter minus the cover’s height.');
+        notes.push('Hollow cover? From above its outline is the bottom edge. If the ruler lay on top, open 📐 → “Measuring a face above or below the ruler?” and enter minus the cover’s height.');
       if(roles.length){
         var all=assignedRoles(), missing=ROLES.filter(function(R){ return all.indexOf(R.toLowerCase())<0; });
         next='This photo is the part’s '+roles.map(cap).join(' and ')+' view.'+
@@ -240,14 +240,39 @@
   }
   // Top / Side / End. With an outline selected the tap makes it that view of the part (and
   // keeps the photo); without one it keeps the photo under that name, to trace later.
+  // The stored photo on screen: {i, n, label} (its place in the job), or null.
+  function photoHere(){
+    var J=window.CalibJob;
+    if(!J || typeof J.photos!=='function' || typeof J.openIndex!=='function') return null;
+    try{
+      var i=J.openIndex(), ps=J.photos()||[];
+      if(i==null) return null;
+      for(var k=0;k<ps.length;k++) if(ps[k].i===i) return { i:k, n:ps.length, label:ps[k].label||'' };
+    }catch(e){}
+    return null;
+  }
+  // Top / Side / End before there is an outline: the tap names the photo, and that is shown
+  // at once ("✓ Top" and a word on what to do next). It used to change nothing on screen
+  // until an outline was assigned, so the chip looked broken.
+  function namedHere(){ var p=photoHere(); return p && ROLES.indexOf(p.label)>=0 ? p.label : null; }
   function roleChip(R, here, mini){
-    var on=here.indexOf(R.toLowerCase())>=0;
+    var on=here.indexOf(R.toLowerCase())>=0 || (!here.length && namedHere()===R);
     var b=mkBtn('lbl'+(on?' on':''), (on?'✓ ':'')+R, function(){
       var o=overlay(), P=window.CalibPart3D;
       captureCurrent(R, true);
       if(o && selectedOutline(o) && P && typeof P.assign==='function') P.assign(R.toLowerCase());
+      else if(o && !hasOutline(o)){
+        var t='This photo will be the '+R+'. '+(o.isCalibrated && o.isCalibrated() ? 'Trace the part next (✨ Trace outline).' : 'Set the scale, then trace the part.');
+        // The card says it in its hint line; a toast as well sat right over the chip just
+        // pressed and hid its new '✓'. Only the mini bar, which has no hint line, toasts.
+        if(mini){ try{ if(o._toast) o._toast(t, { autoMs:5000 }); }catch(e){} }
+        hint=t;
+        if(_hintTimer) clearTimeout(_hintTimer);
+        _hintTimer=setTimeout(function(){ _hintTimer=null; hint=''; _sig=null; renderCard(); }, 6000);
+      }
       _sig=null; renderCard();
     });
+    b.setAttribute('aria-pressed', on ? 'true' : 'false');
     b.setAttribute('data-role', R.toLowerCase());
     if(mini) b.title='This outline is the part’s '+R+' view';
     return b;
@@ -268,7 +293,9 @@
     // row until the user asks for the rest.
     var narrow=(window.innerWidth||1000)<=600;
     var mini=!!(narrow && sel && _expandedFor!==sel.id);
-    var sig=[st.text, st.notes.join('/'), n, hint, here.join(','), all.join(','), !!sel, outline, mini].join('|');
+    var ph=photoHere();
+    var sig=[st.text, st.notes.join('/'), n, hint, here.join(','), all.join(','), !!sel, outline, mini, o.scaleSource ? o.scaleSource() : '',
+             ph ? ph.i+'/'+ph.n+'/'+ph.label : ''].join('|');
     if(card && sig===_sig) return;   // nothing shown changed → no rebuild
     _sig=sig;
     if(!card){ card=document.createElement('div'); card.id='cal-simple'; document.body.appendChild(card); }
@@ -278,12 +305,30 @@
       var mr=document.createElement('div'); mr.className='row';
       var mt=document.createElement('span'); mt.className='mtx'; mt.textContent='This outline is the part’s…';
       mr.appendChild(mt);
+      // Squaring up is the next step on a ruler-scaled photo, and the phone's mini bar was the
+      // only part of the card left in sight after the trace: say it here too.
+      // A line of its own above the role chips, which stay: naming the view is still a step.
+      if(o.scaleSource && o.scaleSource()==='line' && typeof o.squareUp==='function'){
+        var sr=document.createElement('div'); sr.className='row'; sr.style.marginBottom='6px';
+        var st=document.createElement('span'); st.className='mtx'; st.textContent='Next:';
+        sr.appendChild(st);
+        sr.appendChild(mkBtn('prim', '⊞ Square up', function(){ o.squareUp(); }, 'cal-simple-square-mini'));
+        card.appendChild(sr);
+      }
       ROLES.forEach(function(R){ mr.appendChild(roleChip(R, here, true)); });
       var more=mkBtn('ghost', '▴', function(){ _expandedFor=sel.id; _sig=null; renderCard(); }, 'cal-simple-more');
       more.setAttribute('aria-label', 'Show the whole card');
       mr.appendChild(more);
       card.appendChild(mr);
       return;
+    }
+    // A later photo of the job, not yet given a role: say which photo it is and ask.
+    if(ph && ph.n>=2 && !here.length && !namedHere()){
+      var miss=ROLES.filter(function(R){ return all.indexOf(R.toLowerCase())<0; });
+      var q=document.createElement('div'); q.id='cal-simple-photo-of';
+      q.style.cssText='font-size:13px;color:#cfe6ee;margin:0 0 6px;';
+      q.textContent='Photo '+(ph.i+1)+' of '+ph.n+': is it the '+(miss.length ? miss.join(' or ') : 'Top, Side or End')+'?';
+      card.appendChild(q);
     }
     var s=document.createElement('div'); s.className='st'; s.style.color = st.ok?'#8fe6b6':'#e6b970'; s.textContent=st.text; card.appendChild(s);
     st.notes.forEach(function(t){ var d=document.createElement('div'); d.className='note'; d.textContent=t; card.appendChild(d); });
@@ -314,12 +359,24 @@
     // fix), producing a to-scale, extrudable DXF profile that rides along with the submission.
     var trace=mkBtn(traceLead?'prim':'ghost', '✨ Trace outline', function(){ markReturn(overlay()); setSimple(false); applyMode(true); var o=overlay(); if(o){ if(o.armAutoOutline) o.armAutoOutline(); else if(o.setMode) o.setMode('outline'); } }, 'cal-simple-trace');
     r2.appendChild(neu); r2.appendChild(trace);
+    // Traced with a ruler that has not squared the photo yet: the next step is Square up (it
+    // takes the camera tilt out of the size), offered here rather than only in Tidy ▾.
+    if(outline && o.scaleSource && o.scaleSource()==='line' && typeof o.squareUp==='function'){
+      r2.appendChild(mkBtn(buildLead?'ghost':'prim', '⊞ Next: Square up', function(){
+        // Square up works on the selected outline: pick the last traced one when none is.
+        if(!selectedOutline(o) && o.ann){
+          var outs=o.ann.items.filter(function(x){ return x.type==='polyline' && x.closed && Array.isArray(x.pts) && x.pts.length>=4; });
+          if(outs.length) o.ann.selectedId=outs[outs.length-1].id;
+        }
+        o.squareUp();
+      }, 'cal-simple-square'));
+    }
     if(buildLead && window.CalibPart3D && typeof window.CalibPart3D.open==='function'){
       r2.appendChild(mkBtn('prim', '🧩 Build 3D part ('+all.length+')', function(){ window.CalibPart3D.open(); }, 'cal-simple-build'));
     }
     // An unscaled photo is not added by opening the panel: it carried no millimetres, and
     // landed in the job as "View 1 · no scale". The panel's chips still add it on purpose.
-    var sub=mkBtn('ghost', 'Review & Submit'+(n?' ('+n+')':''), function(){
+    var sub=mkBtn('ghost', (/[?&]embed=1(?:&|$)/.test(location.search) ? 'Review & Submit' : 'Job')+(n?' ('+n+')':''), function(){
       var o=overlay(); if(o && o.isCalibrated && o.isCalibrated()) captureCurrent();
       if(window.CalibJob) window.CalibJob.open(); }, 'cal-simple-submit');
     // The user's own choice of the full toolbar sticks: nothing brings the card back.
@@ -346,7 +403,7 @@
     var n=(window.CalibJob&&window.CalibJob.count)?window.CalibJob.count():0;
     var built=assignedRoles().length>0;
     hint = n ? ('Saved — '+n+' photo'+(n===1?'':'s')+' kept with this part. Take another with 📷 Add another photo'+
-                (built ? ', or 🧩 Build 3D part.' : ', or Review & Submit.')) : '';
+                (built ? ', or 🧩 Build 3D part.' : ', or 📋 Job to save it.')) : '';
     _sig=null; renderCard();
     if(_hintTimer) clearTimeout(_hintTimer);
     _hintTimer=setTimeout(function(){ _hintTimer=null; hint=''; _sig=null; renderCard(); }, 4000);

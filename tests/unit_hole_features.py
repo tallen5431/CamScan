@@ -17,7 +17,8 @@ the hole it cut:
   - 'near' means the face the photo saw: a Side hole, and the Top of an open-top tray;
   - round_mm / fillet_mm remove the right area, and too large a radius is refused;
   - junk specs are a 400, never a 500; untyped holes build exactly as before;
-  - GET /api/holes/table and holes_table.suggest.
+  - GET /api/holes/table and holes_table.suggest (pin holes, posts and the bed chamfer are in
+    unit_part_fit.py).
 
     python tests/unit_hole_features.py
 """
@@ -487,7 +488,8 @@ def main():
     t = j.get("types") or {}
     shape = {"clearance": {"size", "d"}, "countersink": {"size", "d", "head_d", "angle"},
              "counterbore": {"size", "d", "head_d", "head_h"}, "insert": {"size", "d", "depth"},
-             "nut": {"size", "d", "af", "h"}, "pilot": {"size", "d"}, "trim": {"size", "d"}}
+             "nut": {"size", "d", "af", "h"}, "pilot": {"size", "d"}, "trim": {"size", "d"},
+             "pin": {"size", "d"}}
     check("GET /api/holes/table: every type with its fields, and the suggestion rule",
           j.get("ok") is True and isinstance(j.get("suggest"), str) and set(t) == set(shape)
           and all(t[k] and all(set(r) == shape[k] for r in t[k]) for k in shape))

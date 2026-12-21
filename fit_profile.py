@@ -8,11 +8,18 @@ Both are properties of one printer with one plastic, so they are measured once, 
 and kept as a named profile:
 
     { printer, material, hole_comp_mm, slip_mm, snug_mm, press_mm,
-      shrink_xy_pct, shrink_z_pct, bed_mm: [x, y, z], updated }
+      shrink_xy_pct, shrink_z_pct, bed_chamfer_mm, bed_mm: [x, y, z], updated }
 
-  hole_comp_mm   added to every typed hole's cut diameter (hole_features.resolve)
-  slip/snug/press the extra diameter a hole needs for a peg to slide, push, or press in
+  hole_comp_mm   added to every typed hole's cut diameter (hole_features.resolve), except a
+                 pin hole's
+  slip/snug/press the extra DIAMETER a hole needs over the peg for it to slide, push, or press
+                 in: the offset of the coupon's peg hole it did that in (no notch = +0.0,
+                 each notch +0.1). A pin hole is cut pin + this, with no hole compensation on
+                 top: the coupon's holes were drawn uncompensated, so the offset already
+                 carries this printer's error
   shrink_*_pct   the printed file is scaled up by this much (part_builder._shrink)
+  bed_chamfer_mm a 45 deg chamfer on the edges and holes that touch the bed, in the printed
+                 file only, for the first layer's squash (elephant's foot): 0 turns it off
   bed_mm         the printer's build volume, for "this will not fit on the bed" warnings
 
 The profiles live in data/fit_profiles.json (or the path in CAMSCAN_FIT_PROFILES), written
@@ -51,12 +58,15 @@ RANGES = {
     "press_mm": (0.0, 1.5),
     "shrink_xy_pct": (-2.0, 3.0),   # inside hole_features.SHRINK_RANGE
     "shrink_z_pct": (-2.0, 3.0),
+    "bed_chamfer_mm": (0.0, 1.5),   # as hole_features.BED_CHAMFER_RANGE
 }
 BED_RANGE = (50.0, 1000.0)
 
 DEFAULT_PROFILE: Dict[str, Any] = {
     "printer": "", "material": "", "hole_comp_mm": 0.2, "slip_mm": 0.4, "snug_mm": 0.2,
-    "press_mm": 0.0, "shrink_xy_pct": 0.0, "shrink_z_pct": 0.0, "bed_mm": [256.0, 256.0, 256.0],
+    # 0.4 mm: about the first layer's squash on a 0.4 mm nozzle at a 0.2 mm first layer.
+    "press_mm": 0.0, "shrink_xy_pct": 0.0, "shrink_z_pct": 0.0, "bed_chamfer_mm": 0.4,
+    "bed_mm": [256.0, 256.0, 256.0],
     "updated": None,
 }
 
@@ -107,7 +117,8 @@ def _text(value, what: str) -> str:
 
 
 _WORDS = {"hole_comp_mm": "Hole compensation", "slip_mm": "Slip fit", "snug_mm": "Snug fit",
-          "press_mm": "Press fit", "shrink_xy_pct": "Shrink across", "shrink_z_pct": "Shrink in height"}
+          "press_mm": "Press fit", "shrink_xy_pct": "Shrink across", "shrink_z_pct": "Shrink in height",
+          "bed_chamfer_mm": "Bed chamfer"}
 
 
 def normalize_name(raw) -> str:

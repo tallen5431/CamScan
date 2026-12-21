@@ -145,6 +145,15 @@ def phone(browser, bundle_path):
     pg.on("pageerror", lambda e: errors.append(str(e)))
     _open(pg, bundle_path)
     pg.evaluate(f"(()=>{{const o={OV};o.clearManualScale();o.setMode('setscale');o.requestDraw();}})()")
+    # Picking a tool leaves the guided card (calib.simple.js polls every 500 ms) and the photo
+    # is refitted for the full toolbar: let that land before working out where to tap. The
+    # photo now sits at the top on a phone, so a mapping taken before the refit no longer
+    # matches the one the taps meet.
+    try:
+        pg.wait_for_function("!document.body.classList.contains('camscan-simple')", timeout=3000)
+    except Exception:
+        pass
+    time.sleep(0.6)
     hint = pg.evaluate(f"{OV}._toolHint()")
     assert "two numbered marks far apart" in hint, f"set-scale hint does not talk about the ruler: {hint!r}"
 
@@ -222,6 +231,11 @@ def desktop(browser, bundle_path):
     pg.on("pageerror", lambda e: errors.append(str(e)))
     _open(pg, bundle_path)
     pg.evaluate(f"(()=>{{const o={OV};o.setManualScaleFromPixels(100,50);o.setMode('rectangle');o.requestDraw();}})()")
+    try:   # the tool leaves the guided card and the photo is refitted: let that land first
+        pg.wait_for_function("!document.body.classList.contains('camscan-simple')", timeout=3000)
+    except Exception:
+        pass
+    time.sleep(0.6)
     assert "drag, or tap two corners" in pg.evaluate(f"{OV}._toolHint()"), "Area hint does not mention the drag"
     a = pg.evaluate(TO_SCREEN, [200, 300])
     b = pg.evaluate(TO_SCREEN, [400, 600])

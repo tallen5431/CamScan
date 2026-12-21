@@ -2,10 +2,12 @@
 
   1. The landing card's 📋 Customer photo guide link opens the guide, and Copy link copies
      its absolute address.
-  2. ✅ Job done in the 3D part's bar opens the job card; saving it logs 'job_done' with the
-     current job's id, and a toast says so. Every page event carries job_id.
-  3. The card's Fit result logs 'fit_outcome' for one interface (and refuses a half-filled
-     one in words); both reach the server's log.
+  2. "After printing: ✅ Job done", under the downloads, opens the card on its first step
+     (How the job went); its one Save logs 'job_done' with the current job's id, and a toast
+     says so. Every page event carries job_id.
+  3. Opened again after the job was logged, the card starts on step 2 (Fit result); the same
+     Save logs 'fit_outcome' for one interface (and refuses a half-filled one in words); both
+     reach the server's log.
   4. A small photo with no camera data (as email squeezes them) says so in the upload status,
      and asks for the original; the photo's provenance is in the page's log; Settings has
      the guide's link too.
@@ -141,8 +143,13 @@ def main():
             pg.wait_for_selector("#cal-part-jobdone", state="visible", timeout=10000)
             jid = pg.evaluate("window.CalibJob.id()")
             assert jid and jid.startswith("job-"), f"job id: {jid!r}"
+            # Under the downloads, not in the 3D bar beside Line up / Real size.
+            assert pg.evaluate("!!document.getElementById('cal-part-jobdone').closest('#cal-part-after')"), "Job done is not under the downloads"
+            assert "After printing" in pg.inner_text("#cal-part-after"), pg.inner_text("#cal-part-after")
             pg.click("#cal-part-jobdone")
             pg.wait_for_selector("#cal-jobdone", state="visible", timeout=5000)
+            assert pg.is_visible("#cal-jd-p-job") and not pg.is_visible("#cal-jd-p-fit"), "a fresh job does not start on step 1"
+            assert pg.locator("#cal-jd-fitsave").count() == 0 and pg.locator("#cal-jd-save").count() == 1, "more than one Save"
             assert pg.evaluate("document.activeElement && document.activeElement.id") == "cal-jd-type"
             pg.click("#cal-jd-save")                       # no job type: refused in words, nothing logged
             pg.wait_for_function("(document.getElementById('cal-jd-toast')||{}).textContent && "
@@ -167,13 +174,15 @@ def main():
             # 3. Fit result.
             pg.click("#cal-part-jobdone")
             pg.wait_for_selector("#cal-jobdone", state="visible", timeout=5000)
+            assert pg.is_visible("#cal-jd-p-fit") and not pg.is_visible("#cal-jd-p-job"), "coming back later does not open on Fit result"
+            print("[PASS] the After-printing card has two steps and one Save — opens on Fit result once the job is logged")
             pg.fill("#cal-jd-iface", "mounting holes")
-            pg.click("#cal-jd-fitsave")                    # no result chosen: refused in words
+            pg.click("#cal-jd-save")                       # no result chosen: refused in words
             pg.wait_for_function("document.getElementById('cal-jd-toast').textContent.includes('how it fitted')", timeout=3000)
             assert not pg.evaluate("window.CalibLog.events().some(e=>e.kind==='fit_outcome')")
             pg.click('#cal-jd-fit button[data-v="tight"]')
             pg.fill("#cal-jd-fitnote", "needed 1 mm more")
-            pg.click("#cal-jd-fitsave")
+            pg.click("#cal-jd-save")
             pg.wait_for_function("document.getElementById('cal-jd-toast').textContent.includes('Fit result saved')", timeout=3000)
             fo = pg.evaluate("window.CalibLog.events().filter(e=>e.kind==='fit_outcome').pop()")
             assert fo and fo["job_id"] == jid and fo["interface"] == "mounting holes" and fo["result"] == "tight" \

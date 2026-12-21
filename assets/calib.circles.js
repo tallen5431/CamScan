@@ -85,7 +85,9 @@ window.CalibCircles = (function(){
     if(opts.showLabel !== false){
       const boxH = Math.round(22 * labelScale) + 20 * labelScale;
       D().boxLabel(ctx, canvas, cx, cy - r - 15, diamLabel, labelScale, C.circle);
-      D().boxLabel(ctx, canvas, cx, cy - r - 15 - boxH - 8, areaLabel, labelScale, C.circle);
+      // The area means nothing for fitting a bolt and a second box cluttered every small hole
+      // (it is in the info sheet); only the PNG export asks for it (opts.showArea).
+      if(opts.showArea) D().boxLabel(ctx, canvas, cx, cy - r - 15 - boxH - 8, areaLabel, labelScale, C.circle);
     }
   }
 

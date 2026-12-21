@@ -25,6 +25,10 @@ ignored and the built-in table is used.
               clearance hole. The trap is cut NUT_FIT_MM over both.
   pilot       self-tapping (thread-forming) screws into plastic
   trim        push-pin trim rivets and clips, by the hole they snap into
+  pin         a hole for a pin, shaft or peg: `d` is the PIN's diameter (dowel pins, drill
+              rod, common shafts). The hole is cut d + the printer profile's slip / snug /
+              press fit (PIN_FITS), measured on the fit coupon, so these rows are the pins
+              themselves, not holes.
 """
 import copy
 import json
@@ -87,12 +91,31 @@ _TYPES_DEFAULT: Dict[str, List[Dict[str, Any]]] = {
     "trim": [{"size": s, "d": d}
              for s, d in (("6.0", 6.0), ("6.3", 6.3), ("6.5", 6.5), ("7", 7.0), ("8", 8.0),
                           ("9", 9.0), ("10", 10.0))],
+    # Metric dowel pins (ISO 2338/8734) and the imperial ones and drill rod a US shop stocks.
+    "pin": ([{"size": s, "d": d} for s, d in (("2", 2.0), ("2.5", 2.5), ("3", 3.0), ("4", 4.0),
+                                              ("5", 5.0), ("6", 6.0), ("8", 8.0), ("10", 10.0),
+                                              ("12", 12.0), ("16", 16.0), ("20", 20.0))]
+            + [{"size": s, "d": _i(x)} for s, x in (('1/8"', 1 / 8), ('3/16"', 3 / 16), ('1/4"', 1 / 4),
+                                                     ('5/16"', 5 / 16), ('3/8"', 3 / 8), ('1/2"', 1 / 2))]),
 }
+
+# Pin holes: how the pin should go in, and the fit-profile field that holds the extra diameter
+# the hole needs over the pin for that (measured with the coupon's printed peg: the offset of
+# the hole it slides / pushes / presses into). The default is the one a locating pin wants.
+PIN_FITS = ("slip", "snug", "press")
+PIN_FIT_DEFAULT = "snug"
+PIN_FIT_FIELD = {"slip": "slip_mm", "snug": "snug_mm", "press": "press_mm"}
+PIN_FIT_WORDS = {"slip": "slides in freely (it can turn and come out)",
+                 "snug": "pushes in by hand and stays put",
+                 "press": "has to be pressed or tapped in, and holds tight"}
+PIN_RULE = ("A pin hole is cut to the pin's diameter plus the printer profile's slip, snug or "
+            "press fit (measured on the fit coupon, so hole compensation is not added on top). "
+            "Type the diameter of the pin, shaft or peg that goes in, not of the hole.")
 
 # The numeric fields each type's rows carry, besides size.
 FIELDS = {"clearance": ("d",), "countersink": ("d", "head_d", "angle"),
           "counterbore": ("d", "head_d", "head_h"), "insert": ("d", "depth"),
-          "nut": ("d", "af", "h"), "pilot": ("d",), "trim": ("d",)}
+          "nut": ("d", "af", "h"), "pilot": ("d",), "trim": ("d",), "pin": ("d",)}
 TABLE_TYPES = tuple(FIELDS)
 
 SUGGEST_RULE = ("The suggested size is the one whose hole is closest to the measured hole "
@@ -177,31 +200,58 @@ def sizes(kind: str) -> List[str]:
     return [r["size"] for r in table().get(kind, [])]
 
 
-def suggest(d_measured: float, kind: str) -> Optional[Dict[str, Any]]:
+# A screw hole read off a photo is good to a few tenths of a mm, so the nearest size can land on
+# an imperial screw nobody uses here: a traced 8.41 mm hole picked 5/16" over M8. Screw sizes
+# go to the nearest metric one unless an imperial size is clearly (1 mm) closer: an 8.4 mm hole
+# is ISO 273 fine clearance for M8, 0.6 mm under its medium 9.0 mm. Pins are
+# measured with calipers and imperial dowels are stocked, so they keep the plain nearest.
+METRIC_PREFER_MM = 1.0
+_SCREW_KINDS = ("clearance", "countersink", "counterbore")
+
+
+def suggest(d_measured: float, kind: str, units: str = "mm") -> Optional[Dict[str, Any]]:
     """The table size nearest a measured diameter: {size, d, diff_mm, match, row}, where
     `match` says which diameter matched ('hole' or 'head') and diff_mm = measured - that
-    diameter (positive: the trace reads bigger). None for an unknown type or bad number."""
+    diameter (positive: the trace reads bigger). None for an unknown type or bad number.
+    For screw holes a metric size wins unless an imperial one is METRIC_PREFER_MM closer
+    (the other way round when `units` is 'in')."""
     try:
         m = float(d_measured)
     except (TypeError, ValueError):
         return None
     if kind not in FIELDS or not (math.isfinite(m) and m > 0):
         return None
-    best, best_err = None, None
-    for row in table()[kind]:
-        cands = [("hole", row["d"])]
-        if kind in ("countersink", "counterbore"):
-            cands.append(("head", row["head_d"]))
-        for what, d in cands:
-            diff = m - d
-            # Ties (M4 and #8 are both 4.5 mm) go to the size listed first: metric.
-            if best is None or abs(diff) < best_err - 1e-9:
-                best_err = abs(diff)
-                best = {"size": row["size"], "d": row["d"], "diff_mm": round(diff, 3),
-                        "match": what, "row": dict(row)}
+    def nearest(rows):
+        best, best_err = None, None
+        for row in rows:
+            cands = [("hole", row["d"])]
+            if kind in ("countersink", "counterbore"):
+                cands.append(("head", row["head_d"]))
+            for what, d in cands:
+                diff = m - d
+                # Ties (M4 and #8 are both 4.5 mm) go to the size listed first: metric.
+                if best is None or abs(diff) < best_err - 1e-9:
+                    best_err = abs(diff)
+                    best = {"size": row["size"], "d": row["d"], "diff_mm": round(diff, 3),
+                            "match": what, "row": dict(row)}
+        return best
+
+    rows = table()[kind]
+    best = nearest(rows)
+    if best is None or kind not in _SCREW_KINDS:
+        return best
+    inch = str(units or "").lower() in ("in", "inch")
+    mine = nearest([r for r in rows if str(r["size"]).startswith("M") != inch])
+    if mine is not None and abs(mine["diff_mm"]) <= abs(best["diff_mm"]) + METRIC_PREFER_MM:
+        return mine
     return best
 
 
 def api_table() -> Dict[str, Any]:
-    """The body of GET /api/holes/table: {ok, types, suggest}."""
-    return {"ok": True, "types": table(), "suggest": SUGGEST_RULE}
+    """The body of GET /api/holes/table: {ok, types, suggest, fits}. fits.pin says how a pin
+    hole is sized: {fits: [slip, snug, press], default, field: {fit: profile field},
+    words: {fit: what it means}, rule}."""
+    return {"ok": True, "types": table(), "suggest": SUGGEST_RULE,
+            "fits": {"pin": {"fits": list(PIN_FITS), "default": PIN_FIT_DEFAULT,
+                             "field": dict(PIN_FIT_FIELD), "words": dict(PIN_FIT_WORDS),
+                             "rule": PIN_RULE}}}
