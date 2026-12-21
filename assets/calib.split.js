@@ -491,10 +491,11 @@
     // Pins: which pins. Only for Pins — the other joints have nothing to choose.
     if(eff === 'pins'){
       var pr = document.createElement('div'); pr.id = 'cal-split-pin'; pr.style.cssText = 'display:flex;flex-wrap:wrap;gap:8px;margin:8px 0 0;align-items:flex-end;';
-      var kl = document.createElement('label'); kl.style.cssText = 'display:flex;flex-direction:column;gap:3px;font-size:12px;color:#9fb2bb;flex:1 1 200px;';
+      var kl = document.createElement('label'); kl.style.cssText = 'display:flex;flex-direction:column;gap:3px;font-size:12px;color:#9fb2bb;flex:1 1 200px;min-width:0;';
       kl.appendChild(document.createTextNode('Pins'));
       var ks = document.createElement('select'); ks.id = 'cal-split-pin-kind';
-      ks.style.cssText = 'min-height:44px;padding:4px 8px;background:#0b1013;border:1px solid #29414c;border-radius:8px;color:#eef;font:14px Segoe UI,system-ui,sans-serif;max-width:100%;';
+      ks.style.cssText = 'min-height:44px;padding:4px 8px;background:#0b1013;border:1px solid #29414c;border-radius:8px;color:#eef;font:14px Segoe UI,system-ui,sans-serif;width:100%;max-width:100%;min-width:0;';
+      // A long option label sized the select past a 390 px screen on CI's fonts: let it shrink.
       Object.keys(PIN_KINDS).forEach(function(k){ var o = document.createElement('option'); o.value = k; o.textContent = PIN_KINDS[k].label; ks.appendChild(o); });
       ks.value = st.pin.kind;
       ks.onchange = function(){ var s2 = settings(ctx.opts()); s2.pin = { kind: ks.value, d_mm: PIN_KINDS[ks.value].d }; changed(s2, 'pin_kind', { kind: ks.value }); };
