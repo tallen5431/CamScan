@@ -69,6 +69,9 @@
   var seen = null;
   function hook(o){
     if(!o || o === seen || !o.img || !(o.img.naturalWidth > 0)) return;
+    // The photo can load before its calibration JSON: logging then recorded no phone data
+    // (lens, tilt, 'downsized') and never logged the photo again. Wait for the JSON.
+    if(!o.data) return;
     seen = o;
     var el = document.querySelector('.cal-view');
     add('photo', { w: o.img.naturalWidth, h: o.img.naturalHeight, reopened: !!(el && el.getAttribute('data-job-reopened')),
